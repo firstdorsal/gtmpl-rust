@@ -107,7 +107,9 @@ pub enum ParseError {
     UnexpectedInDefineClause(String),
     #[error("unexpected end")]
     UnexpectedEnd,
-    #[error("template nested more than {0} levels deep")]
+    #[error(
+        "template nested more than {0} levels deep (parentheses and else-if count towards this)"
+    )]
     MaxParseDepth(usize),
     #[error("template: {0}:{1}")]
     WithContext(ErrorContext, String),
@@ -198,6 +200,9 @@ pub enum ExecError {
     #[error("a function produced a value larger than the {limit} allowed")]
     #[non_exhaustive]
     ValueTooLarge { limit: usize },
+    #[error("the render would hold more than the {limit} bytes of values allowed")]
+    #[non_exhaustive]
+    TooMuchHeld { limit: usize },
     #[error("a function produced a value nested deeper than the {limit} levels allowed")]
     #[non_exhaustive]
     ValueTooDeep { limit: usize },

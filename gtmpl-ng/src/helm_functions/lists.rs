@@ -397,28 +397,25 @@ pub fn until_step(args: &[Value]) -> Result<Value, FuncError> {
         return Err(FuncError::Generic("Step cannot be zero".to_string()));
     }
 
-    // The loop itself is the bound here: a step that never reaches the end simply
-    // stops, so what needs checking is how many values fit between the two.
-    crate::helm_functions::bounded_elements(
-        end.saturating_sub(start)
-            .saturating_div(step)
-            .saturating_abs(),
+    // How many values lie between the two, in `i128` because the distance between two
+    // `i64` need not fit into one. A step that leads away from the stop yields none.
+    let distance = i128::from(end) - i128::from(start);
+    let count = if (distance > 0) == (step > 0) {
+        distance
+            .unsigned_abs()
+            .div_ceil(u128::from(step.unsigned_abs()))
+    } else {
+        0
+    };
+    let count = crate::helm_functions::bounded_elements(
+        i64::try_from(count).unwrap_or(i64::MAX),
         "untilStep",
     )?;
-    let mut result = Vec::new();
-    if step > 0 {
-        let mut i = start;
-        while i < end {
-            result.push(Value::Number(i.into()));
-            i += step;
-        }
-    } else {
-        let mut i = start;
-        while i > end {
-            result.push(Value::Number(i.into()));
-            i += step;
-        }
-    }
+    // The value past the last one may not exist, which ends the sequence early.
+    let result: Vec<Value> = std::iter::successors(Some(start), |i| i.checked_add(step))
+        .take(count)
+        .map(|i| Value::Number(i.into()))
+        .collect();
 
     Ok(Value::Array(result))
 }

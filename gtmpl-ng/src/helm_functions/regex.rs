@@ -1,3 +1,4 @@
+use crate::funcs::refuse_past_output_limit;
 use crate::{FuncError, Value};
 use regex::Regex;
 
@@ -56,7 +57,7 @@ pub fn regex_find_all(args: &[Value]) -> Result<Value, FuncError> {
         .take(if count_num < 0 {
             usize::MAX
         } else {
-            count_num as usize
+            usize::try_from(count_num).unwrap_or(usize::MAX)
         })
         .map(|m| Value::String(m.as_str().to_string()))
         .collect();
@@ -99,33 +100,92 @@ pub fn must_regex_find(args: &[Value]) -> Result<Value, FuncError> {
     regex_find(args)
 }
 
-/// Replace all matches
+/// Replace all matches, expanding `$1` and `${name}` in the replacement. As in Sprig:
+/// `regexReplaceAll regex text replacement`.
 pub fn regex_replace_all(args: &[Value]) -> Result<Value, FuncError> {
-    let pattern = args.first().ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 3 arguments.".to_string(),
-        3,
-    ))?;
-    let replacement = args.get(1).ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 3 arguments.".to_string(),
-        3,
-    ))?;
-    let text = args.get(2).ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 3 arguments.".to_string(),
-        3,
-    ))?;
+    replace_all(args, false)
+}
 
-    let pattern_str = pattern.to_string();
-    let replacement_str = replacement.to_string();
-    let text_str = text.to_string();
+fn replace_all(args: &[Value], literal: bool) -> Result<Value, FuncError> {
+    let [pattern, text, replacement] = args else {
+        return Err(FuncError::ExactlyXArgs(
+            "This function requires exactly 3 arguments.".to_string(),
+            3,
+        ));
+    };
 
-    let re = Regex::new(&pattern_str)
+    let re = Regex::new(&pattern.to_string())
         .map_err(|e| FuncError::Generic(format!("Invalid regex: {}", e)))?;
 
-    let result = re
-        .replace_all(&text_str, replacement_str.as_str())
-        .to_string();
+    replace_within_budget(&re, &text.to_string(), &replacement.to_string(), literal)
+        .map(Value::String)
+}
 
-    Ok(Value::String(result))
+/// `Regex::replace_all`, refusing an output past
+/// [`Limits::function_output`](crate::Limits::function_output) while building it: the
+/// length of the text, the matches and the replacement multiply.
+#[expect(
+    clippy::string_slice,
+    reason = "match boundaries of a `&str` regex are character boundaries"
+)]
+fn replace_within_budget(
+    re: &Regex,
+    text: &str,
+    replacement: &str,
+    literal: bool,
+) -> Result<String, FuncError> {
+    // Expanded one reference at a time, so that the length is checked before the next
+    // one adds up to another whole match.
+    let pieces = if literal {
+        Vec::new()
+    } else {
+        split_at_references(replacement)
+    };
+    let mut out = String::new();
+    let mut copied = 0;
+    for captures in re.captures_iter(text) {
+        let Some(found) = captures.get(0) else {
+            continue;
+        };
+        out.push_str(&text[copied..found.start()]);
+        if literal {
+            out.push_str(replacement);
+            refuse_past_output_limit("regexReplaceAll", out.len())?;
+        }
+        for piece in &pieces {
+            captures.expand(piece, &mut out);
+            refuse_past_output_limit("regexReplaceAll", out.len())?;
+        }
+        copied = found.end();
+    }
+    out.push_str(&text[copied..]);
+    refuse_past_output_limit("regexReplaceAll", out.len())?;
+    Ok(out)
+}
+
+/// Cuts a replacement so that no piece holds more than one group reference and
+/// expanding the pieces one after another gives what expanding the whole would.
+fn split_at_references(replacement: &str) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut rest = replacement;
+    while !rest.is_empty() {
+        let end = if rest.starts_with("$$") {
+            2
+        } else if let Some(closing) = rest.starts_with("${").then(|| rest.find('}')).flatten() {
+            closing + 1
+        } else {
+            // Up to the next `$`, not counting one this piece starts with.
+            let skipped = usize::from(rest.starts_with('$'));
+            rest.match_indices('$')
+                .map(|(at, _)| at)
+                .find(|at| *at >= skipped)
+                .unwrap_or(rest.len())
+        };
+        let (piece, after) = rest.split_at(end);
+        pieces.push(piece);
+        rest = after;
+    }
+    pieces
 }
 
 /// Replace all matches (must version)
@@ -133,14 +193,14 @@ pub fn must_regex_replace_all(args: &[Value]) -> Result<Value, FuncError> {
     regex_replace_all(args)
 }
 
-/// Replace all matches literally
+/// Replace all matches, taking the replacement as it is, `$` included
 pub fn regex_replace_all_literal(args: &[Value]) -> Result<Value, FuncError> {
-    regex_replace_all(args)
+    replace_all(args, true)
 }
 
 /// Replace all matches literally (must version)
 pub fn must_regex_replace_all_literal(args: &[Value]) -> Result<Value, FuncError> {
-    regex_replace_all(args)
+    regex_replace_all_literal(args)
 }
 
 /// Split string by regex
@@ -173,7 +233,7 @@ pub fn regex_split(args: &[Value]) -> Result<Value, FuncError> {
             .map(|s| Value::String(s.to_string()))
             .collect()
     } else {
-        re.splitn(&text_str, count_num as usize)
+        re.splitn(&text_str, usize::try_from(count_num).unwrap_or(usize::MAX))
             .map(|s| Value::String(s.to_string()))
             .collect()
     };
@@ -221,11 +281,33 @@ mod tests {
     fn test_regex_replace_all() {
         let result = regex_replace_all(&[
             Value::String("[0-9]".to_string()),
-            Value::String("x".to_string()),
             Value::String("abc123def456".to_string()),
+            Value::String("x".to_string()),
         ])
         .unwrap();
         assert_eq!(result.to_string(), "abcxxxdefxxx");
+    }
+
+    /// Expanding piece by piece has to mean the same as expanding at once.
+    #[test]
+    fn a_replacement_is_cut_between_references() {
+        const PARTS: [&str; 9] = ["$", "{", "}", "1", "a", "é", " ", "0", "name"];
+        let re = Regex::new("(?P<name>b)(a*)").unwrap();
+        let text = "xbaaybz";
+        let mut replacements = vec![String::new()];
+        for _ in 0..5 {
+            replacements = replacements
+                .iter()
+                .flat_map(|start| PARTS.iter().map(move |part| format!("{start}{part}")))
+                .collect();
+            for replacement in &replacements {
+                assert_eq!(
+                    replace_within_budget(&re, text, replacement, false).unwrap(),
+                    re.replace_all(text, replacement.as_str()),
+                    "{replacement:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -43,7 +43,18 @@ fn finish_list(list: ListNode) -> ListNode {
 /// 16 levels in a debug build. That is inherent to recursive descent rather than
 /// something a constant can fix. Real templates nest a handful of levels; Go needs no
 /// limit because goroutine stacks grow on demand.
+///
+/// Parentheses and `{{else if}}` share this budget, see `NESTING_BUDGET`.
 const MAX_PARSE_DEPTH: usize = 64;
+
+// Bodies are not the only recursion: parentheses and `{{else if}}` descend too. All
+// three draw on one budget, because their stack frames add up, and each is charged
+// roughly what it costs on the stack: a debug build on a 2 MiB thread overflows at
+// about 69 bodies, 113 parentheses or 208 `else if` branches.
+const BODY_COST: usize = 3;
+const PAREN_COST: usize = 2;
+const ELSE_IF_COST: usize = 1;
+const NESTING_BUDGET: usize = MAX_PARSE_DEPTH * BODY_COST;
 
 pub struct Parser {
     name: String,
@@ -59,7 +70,7 @@ pub struct Parser {
     tree: Option<Tree>,
     tree_stack: VecDeque<Tree>,
     max_tree_id: TreeId,
-    depth: usize,
+    nesting_spent: usize,
     /// How many `{{range}}` bodies enclose what is being parsed. `{{break}}` and
     /// `{{continue}}` are refused at zero, which is what makes them lexically scoped:
     /// one inside a `{{define}}` called from a range is still outside a range.
@@ -74,6 +85,9 @@ pub struct Tree {
     id: TreeId,
     pub root: Option<Nodes>,
     vars: Vec<String>,
+    /// How often each name stands in `vars`, so that looking one up does not scan
+    /// them all.
+    declared: HashMap<String, usize>,
 }
 
 impl Parser {
@@ -92,7 +106,7 @@ impl Parser {
             tree: None,
             tree_stack: VecDeque::new(),
             max_tree_id: 0,
-            depth: 0,
+            nesting_spent: 0,
             range_depth: 0,
             enclosing_range_depth: Vec::new(),
         }
@@ -106,11 +120,24 @@ impl Tree {
             id,
             root: None,
             vars: vec![],
+            declared: HashMap::new(),
         }
     }
 
+    fn push_var(&mut self, name: String) {
+        *self.declared.entry(name.clone()).or_default() += 1;
+        self.vars.push(name);
+    }
+
     pub fn pop_vars(&mut self, n: usize) {
-        self.vars.truncate(n);
+        for name in self.vars.drain(n.min(self.vars.len())..) {
+            if let Some(count) = self.declared.get_mut(&name) {
+                *count -= 1;
+                if *count == 0 {
+                    self.declared.remove(&name);
+                }
+            }
+        }
     }
 }
 
@@ -255,7 +282,7 @@ impl Parser {
 
     fn add_var(&mut self, name: String) -> Result<(), ParseError> {
         let mut tree = self.tree.take().ok_or_else(|| self.error_msg("no tree"))?;
-        tree.vars.push(name);
+        tree.push_var(name);
         self.tree = Some(tree);
         Ok(())
     }
@@ -377,19 +404,29 @@ impl Parser {
     }
 
     fn item_list(&mut self) -> Result<(ListNode, Nodes), ParseError> {
-        // Every nested body reaches the parser through here, so this is the one place
-        // the nesting level has to be counted -- and the counter has to come back down
-        // however the body returns.
-        self.depth += 1;
-        let result = self.item_list_at_depth();
-        self.depth -= 1;
+        // Every nested body is charged here; parentheses and `else if` are charged
+        // where they recurse.
+        self.nested(BODY_COST, Self::item_list_body)
+    }
+
+    /// Runs one recursive step of the parser, refusing it once the budget is spent.
+    /// Every way the parser re-enters itself has to go through here, or a short
+    /// template can overflow the stack.
+    fn nested<T>(
+        &mut self,
+        cost: usize,
+        step: impl FnOnce(&mut Self) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        if self.nesting_spent + cost > NESTING_BUDGET {
+            return Err(ParseError::MaxParseDepth(MAX_PARSE_DEPTH));
+        }
+        self.nesting_spent += cost;
+        let result = step(self);
+        self.nesting_spent -= cost;
         result
     }
 
-    fn item_list_at_depth(&mut self) -> Result<(ListNode, Nodes), ParseError> {
-        if self.depth > MAX_PARSE_DEPTH {
-            return Err(ParseError::MaxParseDepth(MAX_PARSE_DEPTH));
-        }
+    fn item_list_body(&mut self) -> Result<(ListNode, Nodes), ParseError> {
         let peeked = self.peek_non_space_must("item list")?;
         let pos = peeked.pos;
         let line = peeked.line;
@@ -496,7 +533,7 @@ impl Parser {
                     self.next_must("else if")?;
                     let mut else_list =
                         ListNode::new(next.pos(), next.line(), next.col(), next.len());
-                    else_list.append(self.if_control()?);
+                    else_list.append(self.nested(ELSE_IF_COST, Self::if_control)?);
                     let else_list = finish_list(else_list);
                     // `else if` shares the enclosing `{{end}}`, which the nested `if`
                     // consumed, so the body runs to wherever that one ended.
@@ -624,7 +661,7 @@ impl Parser {
         let name = if let ItemType::ItemLeftParen = token.typ {
             #[cfg(feature = "gtmpl_dynamic_template")]
             {
-                let pipe = self.pipeline(context)?;
+                let pipe = self.nested(PAREN_COST, |p| p.pipeline(context))?;
                 let close = self.next_must("template name pipeline end")?;
                 // Anchor the name on its parentheses, the way a parenthesised term is
                 // anchored elsewhere, so a span taken from it covers what was written.
@@ -929,7 +966,7 @@ impl Parser {
                 }
             }
             ItemType::ItemLeftParen => {
-                let pipe = self.pipeline("parenthesized pipeline")?;
+                let pipe = self.nested(PAREN_COST, |p| p.pipeline("parenthesized pipeline"))?;
                 let next = self.next_must("parenthesized pipeline")?;
                 if next.typ != ItemType::ItemRightParen {
                     return self.error(&format!("unclosed right paren: unexpected {}", next));
@@ -979,12 +1016,8 @@ impl Parser {
         }
         self.tree
             .as_ref()
-            .and_then(|t| {
-                t.vars
-                    .iter()
-                    .find(|&v| v == name)
-                    .map(|_| VariableNode::new(pos, line, col, len, name))
-            })
+            .filter(|t| t.declared.contains_key(name))
+            .map(|_| VariableNode::new(pos, line, col, len, name))
             .ok_or_else(|| self.error_msg(&format!("undefined variable {}", name)))
     }
 
@@ -1065,7 +1098,7 @@ mod tests_mocked {
             tree: None,
             tree_stack: VecDeque::new(),
             max_tree_id: 0,
-            depth: 0,
+            nesting_spent: 0,
             range_depth: 0,
             enclosing_range_depth: Vec::new(),
         }

@@ -149,3 +149,12 @@ fn an_ordinary_certificate_lifetime_still_works() {
         "{rendered}"
     );
 }
+
+/// Found by `fuzz_templates`: negating `i64::MIN` overflows.
+#[test]
+fn truncating_by_the_smallest_integer_does_not_panic() {
+    assert_eq!(
+        render(r#"{{ trunc -9223372036854775808 "abc" }}"#, Value::Nil).as_deref(),
+        Ok("abc")
+    );
+}

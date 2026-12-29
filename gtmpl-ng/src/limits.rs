@@ -21,6 +21,9 @@
 //! genuinely needs more raises the one limit it needs, and one that only ever renders
 //! templates it wrote itself can use [`Limits::unlimited`].
 //!
+//! A limit on each value is not a limit on their sum: `{{ $b := $a }}`, repeated,
+//! keeps copy after copy, which [`Limits::held_bytes`] stops.
+//!
 //! The counters bound memory and stack. Time is bounded only by the opt-in
 //! [`Limits::deadline`], which that field's documentation makes the case for.
 //!
@@ -93,6 +96,8 @@ use std::time::{Duration, Instant};
 /// **Parse recursion**, which is held at a fixed 64 nested actions. It is not a knob
 /// because there is no safe value above it: nesting is what consumes the real stack
 /// during parsing, and a template rejected at 65 is not one anybody wrote by hand.
+/// Parentheses and `{{else if}}` draw on the same budget: without any nested action
+/// that is 96 nested parentheses or 189 `else if` branches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {
@@ -140,6 +145,17 @@ pub struct Limits {
     /// Default: 1 000 000, which is also the width `printf` refuses past -- Go's own
     /// `fmt` draws its line in the same place.
     pub function_output: Option<usize>,
+
+    /// Roughly how many bytes of values the render may keep at once: variables, the
+    /// arguments of calls in progress, and the values that `{{with}}`, `{{range}}` and
+    /// `{{template}}` set dot to.
+    ///
+    /// [`function_output`](Self::function_output) bounds each value, not how often it
+    /// is kept: `{{ $b := $a }}` copies it, so ten thousand of those hold ten thousand
+    /// times its size. Data from the context counts as soon as the template copies it.
+    ///
+    /// Default: 256 MiB.
+    pub held_bytes: Option<usize>,
 
     /// How long one render may take.
     ///
@@ -198,6 +214,7 @@ impl Limits {
         total_iterations: Some(1_000_000),
         output_bytes: Some(64 * 1024 * 1024),
         function_output: Some(1_000_000),
+        held_bytes: Some(256 * 1024 * 1024),
         deadline: None,
     };
 
@@ -215,6 +232,7 @@ impl Limits {
             total_iterations: None,
             output_bytes: None,
             function_output: None,
+            held_bytes: None,
             deadline: None,
         }
     }
@@ -250,6 +268,13 @@ impl Limits {
     #[must_use]
     pub fn with_function_output(mut self, limit: impl Into<Option<usize>>) -> Limits {
         self.function_output = limit.into();
+        self
+    }
+
+    /// These limits with [`held_bytes`](Self::held_bytes) replaced.
+    #[must_use]
+    pub fn with_held_bytes(mut self, limit: impl Into<Option<usize>>) -> Limits {
+        self.held_bytes = limit.into();
         self
     }
 
@@ -379,7 +404,7 @@ mod tests {
         assert_eq!(remaining(), None);
     }
 
-    /// Each builder replaces its one field and keeps the other four, whatever the
+    /// Each builder replaces its one field and keeps the others, whatever the
     /// starting point.
     #[test]
     fn the_builders_replace_one_field_and_keep_the_rest() {
@@ -388,11 +413,14 @@ mod tests {
             .with_total_iterations(8)
             .with_output_bytes(9)
             .with_function_output(None)
+            .with_held_bytes(10)
             .with_deadline(Duration::from_secs(1));
         assert_eq!(limits.iterations, Some(7));
         assert_eq!(limits.total_iterations, Some(8));
         assert_eq!(limits.output_bytes, Some(9));
         assert_eq!(limits.function_output, None);
+        assert_eq!(limits.held_bytes, Some(10));
+        assert_eq!(limits.with_held_bytes(None).held_bytes, None);
         assert_eq!(limits.deadline, Some(Duration::from_secs(1)));
 
         let lifted = limits.with_iterations(None);

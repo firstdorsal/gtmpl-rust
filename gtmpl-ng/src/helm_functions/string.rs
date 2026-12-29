@@ -166,6 +166,10 @@ pub fn repeat(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(value))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn substr(args: &[Value]) -> Result<Value, FuncError> {
     let start = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 3 arguments.".to_string(),
@@ -221,6 +225,10 @@ pub fn nospace(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(value))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     let trunc_index = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
@@ -242,13 +250,14 @@ pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     // If the request exceeds the string length, fall back to the full string
     // (matching Sprig's `trunc` behaviour and avoiding byte-index panics).
     let (lo, hi) = if trunc_index < 0 {
-        let n = (-trunc_index) as usize;
+        // Negating `i64::MIN` overflows, its absolute value does not.
+        let n = usize::try_from(trunc_index.unsigned_abs()).unwrap_or(usize::MAX);
         if n >= value.len() {
             return Ok(Value::from(value));
         }
         (value.len() - n, value.len())
     } else {
-        let n = trunc_index as usize;
+        let n = usize::try_from(trunc_index).unwrap_or(usize::MAX);
         if n >= value.len() {
             return Ok(Value::from(value));
         }
@@ -263,6 +272,10 @@ pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(&value[lo..hi]))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn abbrev(args: &[Value]) -> Result<Value, FuncError> {
     let max_length = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
@@ -297,6 +310,10 @@ pub fn abbrev(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(out))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn abbrevboth(args: &[Value]) -> Result<Value, FuncError> {
     let left_offset = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 3 arguments.".to_string(),
@@ -381,7 +398,11 @@ pub fn rand_alpha(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -404,7 +425,11 @@ pub fn rand_numeric(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b"0123456789".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -428,7 +453,11 @@ pub fn rand_alpha_num(args: &[Value]) -> Result<Value, FuncError> {
     let charset: Vec<u8> =
         b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -451,7 +480,11 @@ pub fn rand_ascii(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b" !#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -537,6 +570,7 @@ pub fn cat(args: &[Value]) -> Result<Value, FuncError> {
     for arg in args {
         let arg = arg.to_string();
         result.push_str(&arg);
+        crate::funcs::refuse_past_output_limit("cat", result.len())?;
 
         result.push(' ');
     }
@@ -566,7 +600,11 @@ pub fn indent(args: &[Value]) -> Result<Value, FuncError> {
 
     let value = value.to_string();
 
-    let indent = crate::helm_functions::bounded_count(indent as i64, "spaces", "indent")?;
+    let indent = crate::helm_functions::bounded_count(
+        i64::try_from(indent).unwrap_or(i64::MAX),
+        "spaces",
+        "indent",
+    )?;
 
     // The spaces multiply per line, so the product is the allocation and has to be
     // judged *before* it: a million spaces onto a value of a hundred thousand

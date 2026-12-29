@@ -1,4 +1,8 @@
 use crate::{FuncError, Value};
+use serde::de::{
+    DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor,
+};
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use super::conversion::{
@@ -28,10 +32,123 @@ pub fn from_yaml(args: &[Value]) -> Result<Value, FuncError> {
         1,
     ))?;
     let value = value.to_string();
+    refuse_oversized_yaml(&value)?;
     let value: serde_yaml_neo::Value =
         serde_yaml_neo::from_str(&value).map_err(|e| FuncError::Generic(e.to_string()))?;
     let value = serde_yaml_value_to_gtmpl_value(value);
     Ok(Value::from(value))
+}
+
+/// Refuses a document that would expand past
+/// [`Limits::function_output`](crate::Limits::function_output). Every alias repeats
+/// what it refers to, so a few hundred kilobytes can stand for gigabytes, and the
+/// result would only be measured once it is all in memory. This walks the document
+/// first, expanding the same aliases but keeping nothing, and counts the way the
+/// produced value is counted: string bytes, elements and keys.
+fn refuse_oversized_yaml(document: &str) -> Result<(), FuncError> {
+    let Some(limit) = crate::limits::active().function_output else {
+        return Ok(());
+    };
+    let remaining = Cell::new(limit);
+    let exhausted = Cell::new(false);
+    // A failure that is not about the size is the document's own, which the real
+    // parse reports.
+    let _ = Weigh {
+        remaining: &remaining,
+        exhausted: &exhausted,
+    }
+    .deserialize(serde_yaml_neo::Deserializer::from_str(document));
+    if exhausted.get() {
+        return Err(FuncError::TooMuchOutput {
+            function: "fromYaml".to_owned(),
+            count: limit.saturating_add(1),
+            what: "bytes and elements".to_owned(),
+            limit,
+        });
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Weigh<'a> {
+    remaining: &'a Cell<usize>,
+    exhausted: &'a Cell<bool>,
+}
+
+impl Weigh<'_> {
+    fn charge<E: serde::de::Error>(self, weight: usize) -> Result<(), E> {
+        match self.remaining.get().checked_sub(weight) {
+            Some(left) => {
+                self.remaining.set(left);
+                Ok(())
+            }
+            None => {
+                self.exhausted.set(true);
+                Err(E::custom("document too large"))
+            }
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Weigh<'_> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Weigh<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+
+    fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<(), E> {
+        self.charge(text.len())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
+        while items.next_element_seed(self)?.is_some() {
+            self.charge(1)?;
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut entries: A) -> Result<(), A::Error> {
+        while entries.next_key_seed(self)?.is_some() {
+            entries.next_value_seed(self)?;
+            self.charge(1)?;
+        }
+        Ok(())
+    }
+
+    // A tagged value, `!name value`.
+    fn visit_enum<A: EnumAccess<'de>>(self, tagged: A) -> Result<(), A::Error> {
+        let ((), value) = tagged.variant_seed(self)?;
+        value.newtype_variant_seed(self)
+    }
 }
 
 pub fn to_yaml(args: &[Value]) -> Result<Value, FuncError> {

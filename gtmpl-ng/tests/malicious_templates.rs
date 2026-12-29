@@ -237,7 +237,7 @@ fn the_limits_report_themselves_as_errors() {
 
 /// A value can grow by feeding a function its own output: forty doublings of eight
 /// characters are 2^43 bytes, with every counter content, and the allocator's abort
-/// cannot be caught. The produced-value check stops the doubling at the
+/// cannot be caught. `print` stops the doubling at the
 /// `function_output` budget instead -- and fast, because refusal happens at the
 /// first result past the budget, not after forty of them.
 #[test]
@@ -250,7 +250,7 @@ fn a_value_cannot_double_its_way_past_the_limits() {
     let structured = error.as_structured().expect("raised inside the range");
     assert_eq!(
         structured.message,
-        "a function produced a value larger than the 1000000 allowed"
+        "print: 1048576 bytes is more than the 1000000 this allows"
     );
 }
 

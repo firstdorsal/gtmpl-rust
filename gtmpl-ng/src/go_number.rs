@@ -81,6 +81,10 @@ pub fn separators_are_allowed(text: &str) -> bool {
 /// the rounding decision depends on nothing but "is anything below still non-zero", so
 /// the tail collapses into one sticky digit -- which also bounds the work a long
 /// literal can ask for.
+#[expect(
+    clippy::string_slice,
+    reason = "cuts next to ASCII signs and the `p` found in the text"
+)]
 pub fn read_hexadecimal_float(text: &str) -> HexadecimalFloat {
     let (negative, body) = match text.as_bytes().first() {
         Some(b'-') => (true, &text[1..]),

@@ -547,7 +547,7 @@ impl FieldNode {
             line,
             col,
             len,
-            ident: ident[..]
+            ident: ident
                 .split('.')
                 .filter_map(|s| {
                     if s.is_empty() {
@@ -684,6 +684,10 @@ fn strip_float_separators(text: &str) -> Option<String> {
 /// prefix is resolved and the separators are checked and removed here. A bare leading
 /// zero means octal for an integer but not for a float, which is why `0.5` and `0e1`
 /// come back as `NotInteger` while `017` is octal and `08` is malformed.
+#[expect(
+    clippy::string_slice,
+    reason = "cuts after an ASCII sign or base prefix"
+)]
 fn classify_integer_literal(text: &str) -> IntegerLiteral {
     let (negative, body) = match text.chars().next() {
         Some('-') => (true, &text[1..]),

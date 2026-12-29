@@ -38,6 +38,11 @@
 //! [gtmpl_derive_ng]: https://docs.rs/gtmpl_derive_ng
 //! [gtmpl_value]: https://github.com/fiji-flo/gtmpl_value
 
+// Cutting a `str` at a byte position panics inside a multi-byte character, and the
+// text here comes from templates. A new slice needs `.get(..)`, or an `#[expect]`
+// that says why its positions are character boundaries.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 #[cfg(feature = "gtmpl_value_compat")]
 mod compat;
 mod from;

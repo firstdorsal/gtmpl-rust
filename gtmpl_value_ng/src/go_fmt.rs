@@ -147,7 +147,9 @@ impl FloatFormat {
 /// them, which is what `trim` selects.
 fn decimal_digits(value: f64, significant: Option<usize>, trim: bool) -> (String, i32) {
     let formatted = match significant {
-        Some(count) => format!("{:.*e}", count - 1, value),
+        // Rust's formatter panics on a precision above `u16::MAX`, and past
+        // `EXACT_DIGITS` there are only zeros, which `%g` drops anyway.
+        Some(count) => format!("{:.*e}", count.min(EXACT_DIGITS) - 1, value),
         None => format!("{:e}", value),
     };
     let (mantissa, exponent) = formatted
@@ -164,6 +166,7 @@ fn decimal_digits(value: f64, significant: Option<usize>, trim: bool) -> (String
 }
 
 /// `d.ddde±dd`, with the exponent signed and at least two digits wide, as Go writes it.
+#[expect(clippy::string_slice, reason = "`digits` is ASCII")]
 fn render_exponent(
     digits: &str,
     exponent: i32,
@@ -227,6 +230,7 @@ fn render_general(
 
 /// Writes already-rounded digits in positional notation, so no second rounding can
 /// disagree with the first.
+#[expect(clippy::string_slice, reason = "`digits` is ASCII")]
 fn render_fixed_from_digits(digits: &str, point_position: i32) -> String {
     let digit_count = digits.len() as i32;
     let mut out = String::with_capacity(digits.len() + 8);
