@@ -296,7 +296,8 @@ fn size_within(value: &Value, budget: usize) -> Option<usize> {
     while let Some(value) = stack.pop() {
         size = size.saturating_add(std::mem::size_of::<Value>());
         match value {
-            Value::String(text) => size = size.saturating_add(text.len()),
+            // What is reserved, which can be more than what is used.
+            Value::String(text) => size = size.saturating_add(text.capacity()),
             Value::Array(items) => stack.extend(items),
             Value::Map(entries) | Value::Object(entries) => {
                 for (key, item) in entries {
@@ -569,6 +570,12 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
     // writes to the output.
     fn walk(&mut self, ctx: &Context, node: &'a Nodes) -> Result<Flow, ExecError> {
         self.node = Some(node);
+        // Not every slow node is a call or a loop: a lookup among very many
+        // variables is neither. Text is left out, so that a template of text alone is
+        // never interrupted.
+        if !matches!(node, Nodes::Text(_) | Nodes::List(_)) {
+            self.writer.check_deadline()?;
+        }
         match *node {
             Nodes::Action(ref n) => {
                 let val = self
@@ -704,7 +711,10 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         match *(*first_word) {
             Nodes::Field(ref n) => return self.eval_field_node(ctx, n, &cmd.args, val),
             Nodes::Variable(ref n) => return self.eval_variable_node(n, &cmd.args, val),
-            Nodes::Pipe(ref n) => return self.eval_pipeline(ctx, n),
+            Nodes::Pipe(ref n) => {
+                not_a_function(&cmd.args, val)?;
+                return self.eval_pipeline(ctx, n);
+            }
             Nodes::Chain(ref n) => return self.eval_chain_node(ctx, n, &cmd.args, val),
             Nodes::Identifier(ref n) => return self.eval_function(ctx, n, &cmd.args, val),
             _ => {}
@@ -951,7 +961,9 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         match resolve_field(receiver, field_name)? {
             FieldOutcome::Found(Value::Function(f)) => {
                 self.writer.check_deadline()?;
-                (f.f)(std::slice::from_ref(receiver)).map_err(Into::into)
+                let value = (f.f)(std::slice::from_ref(receiver))?;
+                check_produced_value(&value, &self.template.limits)?;
+                Ok(value)
             }
             FieldOutcome::Found(field) => Ok(field.clone()),
             FieldOutcome::Absent => Ok(Value::NoValue),

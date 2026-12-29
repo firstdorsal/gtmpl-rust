@@ -4,6 +4,7 @@ use serde::de::{
 };
 use std::cell::Cell;
 use std::collections::HashMap;
+use unicode_general_category::{get_general_category, GeneralCategory};
 
 use super::conversion::{
     gtmpl_value_to_serde_json_value, gtmpl_value_to_serde_yaml_value,
@@ -151,19 +152,214 @@ impl<'de> Visitor<'de> for Weigh<'_> {
     }
 }
 
+/// Helm's `toYaml`: keys sorted and numbers written as `gopkg.in/yaml.v2` does, strings that a YAML 1.1 reader would take for
+/// something else quoted, and no newline at the end.
 pub fn to_yaml(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let yaml = serde_yaml_neo::to_string(
-        &gtmpl_value_to_serde_yaml_value(value)
-            .map_err(|e| FuncError::Generic(format!("Error converting to yaml: {}", e)))?,
-    )
-    .map_err(|e| FuncError::Generic(e.to_string()))?;
+    let mut document = gtmpl_value_to_serde_yaml_value(value)
+        .map_err(|e| FuncError::Generic(format!("Error converting to yaml: {}", e)))?;
+
+    // The serializer quotes by the YAML 1.2 rules, writes floats its own way and takes
+    // no instructions, so whatever has to be written differently goes through it as a
+    // marker no value can hold.
+    let marker = format!("gtmpl{}q", uuid::Uuid::new_v4().simple());
+    let mut replacements = Vec::new();
+    prepare(&mut document, &marker, &mut replacements);
+
+    let written =
+        serde_yaml_neo::to_string(&document).map_err(|e| FuncError::Generic(e.to_string()))?;
+    let written = written.strip_suffix('\n').unwrap_or(&written);
+
+    let mut parts = written.split(&marker);
+    let mut yaml = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let (text, rest) = part
+            .split_once('z')
+            .and_then(|(index, rest)| Some((replacements.get(index.parse::<usize>().ok()?)?, rest)))
+            .ok_or_else(|| FuncError::Generic("toYaml: lost a value".to_string()))?;
+        yaml.push_str(text);
+        yaml.push_str(rest);
+    }
 
     Ok(Value::String(yaml))
+}
+
+lazy_static::lazy_static! {
+    /// What `gopkg.in/yaml.v2`, which Helm and Kubernetes read with, takes for a null,
+    /// a boolean, a merge key, a number (base 60 included) or a timestamp. Quoting a
+    /// string that did not need it changes nothing, so this errs on that side.
+    static ref YAML_1_1_NOT_A_STRING: regex::Regex = regex::Regex::new(concat!(
+        r"^(?:|~|null|Null|NULL|<<",
+        r"|y|Y|yes|Yes|YES|n|N|no|No|NO|true|True|TRUE|false|False|FALSE|on|On|ON|off|Off|OFF",
+        r"|\.(?:nan|NaN|NAN)|[-+]?\.(?:inf|Inf|INF)",
+        r"|(?:[-+]_*)?0_*(?:[xX][0-9a-fA-F_]+|[bB]_*[-+]?[01_]+|[oO][0-7_]+)",
+        r"|(?:[-+]_*)?(?:\._*[0-9][0-9_]*|[0-9][0-9_]*(?:\.[0-9_]*)?)(?:_*[eE]_*[-+]?_*[0-9][0-9_]*)?",
+        r"|[-+]?[0-9][0-9_]*(?::[0-5]?[0-9])+(?:\.[0-9_]*)?",
+        r"|[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}(?:[Tt ][0-9:.]+(?:Z|[-+][0-9:]+)?)?",
+        r")$",
+    ))
+    .expect("the pattern is valid");
+}
+
+/// Puts the keys into the order `gopkg.in/yaml.v2` writes them in, and a marker in
+/// place of every value the serializer would not write as it does.
+fn prepare(value: &mut serde_yaml_neo::Value, marker: &str, replacements: &mut Vec<String>) {
+    use serde_yaml_neo::Value as Yaml;
+    let mut replace = |written: String| {
+        replacements.push(written);
+        format!("{marker}{}z", replacements.len() - 1)
+    };
+    match value {
+        // Only digits, letters and punctuation match, none of which needs escaping.
+        Yaml::String(text) if YAML_1_1_NOT_A_STRING.is_match(text) => {
+            *text = replace(format!("\"{text}\""));
+        }
+        Yaml::Number(number) if number.is_f64() => {
+            if let Some(float) = number.as_f64().filter(|float| float.is_finite()) {
+                *value = Yaml::String(replace(yaml_v2_float(float)));
+            }
+        }
+        Yaml::Sequence(items) => {
+            for item in items {
+                prepare(item, marker, replacements);
+            }
+        }
+        Yaml::Mapping(entries) => {
+            let mut sorted: Vec<_> = std::mem::take(entries).into_iter().collect();
+            merge_sort(&mut sorted, &|(a, _), (b, _)| {
+                yaml_v2_less(a.as_str().unwrap_or(""), b.as_str().unwrap_or(""))
+            });
+            for (mut key, mut value) in sorted {
+                prepare(&mut key, marker, replacements);
+                prepare(&mut value, marker, replacements);
+                entries.insert(key, value);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `keyList.Less` of `gopkg.in/yaml.v2` for two strings: letters and other characters
+/// one by one, runs of digits by their value.
+fn yaml_v2_less(a: &str, b: &str) -> bool {
+    let is_digit = |c: char| get_general_category(c) == GeneralCategory::DecimalNumber;
+    let is_letter = |c: char| {
+        use GeneralCategory::*;
+        matches!(
+            get_general_category(c),
+            UppercaseLetter | LowercaseLetter | TitlecaseLetter | ModifierLetter | OtherLetter
+        )
+    };
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let Some(at) = a.iter().zip(&b).position(|(x, y)| x != y) else {
+        return a.len() < b.len();
+    };
+    let (x, y) = (a[at], b[at]);
+    match (is_letter(x), is_letter(y)) {
+        (true, true) => return x < y,
+        (false, false) => {}
+        (_, second) => return second,
+    }
+    // A zero counts as a digit of the number only if it does not lead it.
+    let leading = i64::from(
+        (x == '0' || y == '0')
+            && a[..at]
+                .iter()
+                .rev()
+                .take_while(|c| is_digit(**c))
+                .any(|c| *c != '0'),
+    );
+    let number = |text: &[char]| {
+        let digits = text[at..].iter().take_while(|c| is_digit(**c));
+        digits.fold((leading, 0_usize), |(value, count), c| {
+            let digit = i64::from(u32::from(*c)) - i64::from(u32::from('0'));
+            (value.wrapping_mul(10).wrapping_add(digit), count + 1)
+        })
+    };
+    let ((first, first_length), (second, second_length)) = (number(&a), number(&b));
+    (first, first_length, x) < (second, second_length, y)
+}
+
+/// A stable sort that takes any `less`. The standard sorts may panic on one that is not
+/// a total order, and nothing says that Go's order of keys is one.
+fn merge_sort<T>(items: &mut Vec<T>, less: &impl Fn(&T, &T) -> bool) {
+    if items.len() < 2 {
+        return;
+    }
+    let mut right = items.split_off(items.len() / 2);
+    merge_sort(items, less);
+    merge_sort(&mut right, less);
+    let mut left = std::mem::take(items).into_iter().peekable();
+    let mut right = right.into_iter().peekable();
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        let next = if less(b, a) {
+            right.next()
+        } else {
+            left.next()
+        };
+        items.extend(next);
+    }
+    items.extend(left);
+    items.extend(right);
+}
+
+/// Go's shortest digits of a finite float in exponent form: `d.ddd` and the power.
+fn mantissa_and_exponent(float: f64) -> (String, i32) {
+    let written = format!("{float:e}");
+    match written.split_once('e') {
+        Some((mantissa, exponent)) => (mantissa.to_string(), exponent.parse().unwrap_or(0)),
+        None => (written, 0),
+    }
+}
+
+/// A finite float in decimal notation as Go writes it: the shortest digits, filled up
+/// with zeros. Rust writes every digit of a large whole number instead.
+fn go_fixed_float(float: f64) -> String {
+    if float.fract() != 0.0 {
+        return float.to_string();
+    }
+    let (mantissa, exponent) = mantissa_and_exponent(float);
+    let (sign, mantissa) = match mantissa.strip_prefix('-') {
+        Some(rest) => ("-", rest),
+        None => ("", mantissa.as_str()),
+    };
+    let digits = mantissa.replace('.', "");
+    let width = usize::try_from(exponent).map_or(1, |exponent| exponent + 1);
+    format!("{sign}{digits:0<width$}")
+}
+
+/// A finite float as Go's `encoding/json` writes it.
+fn go_json_float(float: f64) -> String {
+    let size = float.abs();
+    if size != 0.0 && !(1e-6..1e21).contains(&size) {
+        let (mantissa, exponent) = mantissa_and_exponent(float);
+        format!("{mantissa}e{exponent:+}")
+    } else {
+        go_fixed_float(float)
+    }
+}
+
+/// A finite float as Helm's `toYaml` writes it: through JSON, so that a whole number
+/// which fits an integer is read back as one, and otherwise as Go's `%g`.
+fn yaml_v2_float(float: f64) -> String {
+    let json = go_json_float(float);
+    if let Ok(integer) = json.parse::<i64>() {
+        return integer.to_string();
+    }
+    if json.parse::<u64>().is_ok() {
+        return json;
+    }
+    let (mantissa, exponent) = mantissa_and_exponent(float);
+    if !(-4..6).contains(&exponent) {
+        format!("{mantissa}e{exponent:+03}")
+    } else {
+        go_fixed_float(float)
+    }
 }
 
 pub fn from_json(args: &[Value]) -> Result<Value, FuncError> {
@@ -178,6 +374,63 @@ pub fn from_json(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(value))
 }
 
+/// Rewrites a document `serde_json` wrote into what Go's `encoding/json` writes: it
+/// escapes a few characters more, so that the result can be put into HTML, and formats
+/// floats differently. The former only occur inside strings and floats only outside.
+fn as_go_writes(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let mut chars = json.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => in_string = !in_string,
+            '<' => {
+                out.push_str("\\u003c");
+                continue;
+            }
+            '>' => {
+                out.push_str("\\u003e");
+                continue;
+            }
+            '&' => {
+                out.push_str("\\u0026");
+                continue;
+            }
+            '\u{2028}' => {
+                out.push_str("\\u2028");
+                continue;
+            }
+            '\u{2029}' => {
+                out.push_str("\\u2029");
+                continue;
+            }
+            // The escaped character, a quote included, is taken as it is.
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+                continue;
+            }
+            '-' | '0'..='9' if !in_string => {
+                let mut number = String::from(c);
+                while let Some(next) = chars.next_if(|c| "+-.eE0123456789".contains(*c)) {
+                    number.push(next);
+                }
+                // Only a float has a point or an exponent.
+                match number.parse::<f64>() {
+                    Ok(float) if number.contains(['.', 'e', 'E']) => {
+                        out.push_str(&go_json_float(float));
+                    }
+                    _ => out.push_str(&number),
+                }
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
 pub fn to_json(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
@@ -190,7 +443,7 @@ pub fn to_json(args: &[Value]) -> Result<Value, FuncError> {
     )
     .map_err(|e| FuncError::Generic(e.to_string()))?;
 
-    Ok(Value::String(json))
+    Ok(Value::String(as_go_writes(&json)))
 }
 
 pub fn to_pretty_json(args: &[Value]) -> Result<Value, FuncError> {
@@ -205,7 +458,7 @@ pub fn to_pretty_json(args: &[Value]) -> Result<Value, FuncError> {
     )
     .map_err(|e| FuncError::Generic(e.to_string()))?;
 
-    Ok(Value::String(json))
+    Ok(Value::String(as_go_writes(&json)))
 }
 
 #[cfg(test)]
@@ -288,12 +541,12 @@ mod tests {
     #[test]
     fn to_yaml_writes_integers() {
         for (value, expected) in [
-            (Value::from(vec![1u64, 2, 3]), "- 1\n- 2\n- 3\n"),
-            (Value::from(7u64), "7\n"),
-            (Value::from(-5i64), "-5\n"),
-            (Value::from(u64::MAX), "18446744073709551615\n"),
-            (Value::from(1.5f64), "1.5\n"),
-            (Value::from("s"), "s\n"),
+            (Value::from(vec![1u64, 2, 3]), "- 1\n- 2\n- 3"),
+            (Value::from(7u64), "7"),
+            (Value::from(-5i64), "-5"),
+            (Value::from(u64::MAX), "18446744073709551615"),
+            (Value::from(1.5f64), "1.5"),
+            (Value::from("s"), "s"),
         ] {
             assert_eq!(
                 to_yaml(std::slice::from_ref(&value)).unwrap().to_string(),

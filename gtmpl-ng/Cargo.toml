@@ -5,7 +5,7 @@ documentation = "https://docs.rs/crate/gtmpl-ng"
 keywords = ["golang", "template", "templating", "helm"]
 categories = ["template-engine"]
 readme = "README.md"
-include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "tests/**/*.txt", "benches/**/*.rs", "README.md", "LICENSE"]
+include = ["Cargo.toml", "src/**/*.rs", "tests/**/*.rs", "tests/**/*.txt", "!tests/sprig_parity.rs", "benches/**/*.rs", "README.md", "LICENSE"]
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -34,6 +34,7 @@ helm-functions = [
     "dep:serde_json",
     "dep:serde_yaml_neo",
     "dep:regex",
+    "dep:regex-automata",
     "dep:uuid",
     "dep:x509-parser",
     "dep:pem",
@@ -61,13 +62,15 @@ sha2 = { version = "0.10", optional = true }
 md5 = { version = "0.7", optional = true }
 bcrypt = { version = "0.15", optional = true }
 rand = { version = "0.9", optional = true }
-rcgen = { version = "0.13", optional = true }
-time = { version = "0.3", optional = true }
+rcgen = { version = "0.13", features = ["x509-parser"], optional = true }
+time = { version = "0.3.47", optional = true }
 data-encoding = { version = "2.6", optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { version = "1", optional = true }
+serde_json = { version = "1.0.157", optional = true }
 serde_yaml_neo = { version = "0.11", optional = true }
 regex = { version = "1", optional = true }
+# What `regex` is built on, to measure how far a search reads.
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "unicode", "hybrid"], optional = true }
 uuid = { version = "1", features = ["v4"], optional = true }
 x509-parser = { version = "0.16", optional = true }
 pem = { version = "3", optional = true }

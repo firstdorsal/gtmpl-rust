@@ -232,6 +232,9 @@ of them is a breaking change.
 -   **Parsing is bounded.** At most 64 actions may nest, and parentheses and
     `{{else if}}` draw on the same budget: without any nested action that is 96 nested
     parentheses or 189 `else if` branches. Go has no such limit because its stacks grow.
+-   **Regex functions use Rust's `regex` crate**, which is close to Go's `regexp` but
+    not the same: it accepts repeated repetition (`a**`) and the `(?x)` flag, and
+    refuses some literal `{` that Go accepts.
 -   **Some escapes are more lenient than in Go:** `\'` in a double-quoted string,
     `\"` in a character constant, two
     `\u` escapes forming a surrogate pair, and two byte escapes forming one character

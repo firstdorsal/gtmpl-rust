@@ -1,5 +1,7 @@
 use crate::{FuncError, Value};
+use gtmpl_value_ng::NumberKind;
 use std::collections::HashSet;
+use std::fmt::Write as _;
 
 /// Get the first element of a list
 pub fn first(args: &[Value]) -> Result<Value, FuncError> {
@@ -9,10 +11,7 @@ pub fn first(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
 
     match list {
-        Value::Array(arr) => arr
-            .first()
-            .cloned()
-            .ok_or(FuncError::Generic("Array is empty".to_string())),
+        Value::Array(arr) => Ok(arr.first().cloned().unwrap_or(Value::Nil)),
         _ => Err(FuncError::Generic("Argument must be an array".to_string())),
     }
 }
@@ -32,7 +31,7 @@ pub fn rest(args: &[Value]) -> Result<Value, FuncError> {
     match list {
         Value::Array(arr) => {
             if arr.is_empty() {
-                Ok(Value::Array(vec![]))
+                Ok(Value::Nil)
             } else {
                 Ok(Value::Array(arr[1..].to_vec()))
             }
@@ -54,10 +53,7 @@ pub fn last(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
 
     match list {
-        Value::Array(arr) => arr
-            .last()
-            .cloned()
-            .ok_or(FuncError::Generic("Array is empty".to_string())),
+        Value::Array(arr) => Ok(arr.last().cloned().unwrap_or(Value::Nil)),
         _ => Err(FuncError::Generic("Argument must be an array".to_string())),
     }
 }
@@ -77,7 +73,7 @@ pub fn initial(args: &[Value]) -> Result<Value, FuncError> {
     match list {
         Value::Array(arr) => {
             if arr.is_empty() {
-                Ok(Value::Array(vec![]))
+                Ok(Value::Nil)
             } else {
                 Ok(Value::Array(arr[..arr.len() - 1].to_vec()))
             }
@@ -187,6 +183,56 @@ pub fn must_reverse(args: &[Value]) -> Result<Value, FuncError> {
     reverse(args)
 }
 
+/// A text that two values share exactly when Go's `reflect.DeepEqual` holds between
+/// them, so that comparing and hashing work whatever order a map iterates in. `None`
+/// for a value that equals nothing: a NaN, a function, or anything holding one.
+pub(crate) fn equality_key(value: &Value) -> Option<String> {
+    let mut key = String::new();
+    write_equality_key(value, &mut key)?;
+    Some(key)
+}
+
+fn write_equality_key(value: &Value, key: &mut String) -> Option<()> {
+    match value {
+        Value::Nil | Value::NoValue => key.push('n'),
+        Value::Bool(b) => key.push(if *b { 't' } else { 'f' }),
+        // An integer and a float are different types to `DeepEqual`.
+        Value::Number(n) => match n.kind() {
+            NumberKind::Unsigned(u) => write!(key, "i{u};").ok()?,
+            NumberKind::Signed(i) => write!(key, "i{i};").ok()?,
+            NumberKind::Float(f) if f.is_nan() => return None,
+            // Adding zero turns `-0.0` into `0.0`, which it equals.
+            NumberKind::Float(f) => write!(key, "d{};", f + 0.0).ok()?,
+        },
+        Value::String(s) => write_string_key(s, key)?,
+        Value::Array(items) => {
+            key.push('[');
+            for item in items {
+                write_equality_key(item, key)?;
+            }
+            key.push(']');
+        }
+        // The two dictionary variants differ only in where they came from.
+        Value::Map(entries) | Value::Object(entries) => {
+            let mut names: Vec<&String> = entries.keys().collect();
+            names.sort_unstable();
+            key.push('{');
+            for name in names {
+                write_string_key(name, key)?;
+                write_equality_key(entries.get(name)?, key)?;
+            }
+            key.push('}');
+        }
+        Value::Function(_) => return None,
+    }
+    Some(())
+}
+
+fn write_string_key(text: &str, key: &mut String) -> Option<()> {
+    // The length keeps the text from running into what follows it.
+    write!(key, "s{}:{text}", text.len()).ok()
+}
+
 /// Get unique elements from a list
 pub fn uniq(args: &[Value]) -> Result<Value, FuncError> {
     let list = args.first().ok_or(FuncError::ExactlyXArgs(
@@ -197,14 +243,11 @@ pub fn uniq(args: &[Value]) -> Result<Value, FuncError> {
     match list {
         Value::Array(arr) => {
             let mut seen = HashSet::new();
-            let mut result = Vec::new();
-
-            for item in arr {
-                let key = format!("{:?}", item);
-                if seen.insert(key) {
-                    result.push(item.clone());
-                }
-            }
+            let result: Vec<Value> = arr
+                .iter()
+                .filter(|item| equality_key(item).is_none_or(|key| seen.insert(key)))
+                .cloned()
+                .collect();
 
             Ok(Value::Array(result))
         }
@@ -226,10 +269,10 @@ pub fn without(args: &[Value]) -> Result<Value, FuncError> {
 
     match list {
         Value::Array(arr) => {
-            let to_remove: Vec<String> = args[1..].iter().map(|v| format!("{:?}", v)).collect();
+            let to_remove: HashSet<String> = args[1..].iter().filter_map(equality_key).collect();
             let result: Vec<Value> = arr
                 .iter()
-                .filter(|item| !to_remove.contains(&format!("{:?}", item)))
+                .filter(|item| equality_key(item).is_none_or(|key| !to_remove.contains(&key)))
                 .cloned()
                 .collect();
             Ok(Value::Array(result))
@@ -245,25 +288,29 @@ pub fn must_without(args: &[Value]) -> Result<Value, FuncError> {
     without(args)
 }
 
-/// Check if list contains element
+/// Whether a list contains an element: `has element list`, as in Sprig. A nil list
+/// contains nothing.
 pub fn has(args: &[Value]) -> Result<Value, FuncError> {
-    let list = args.first().ok_or(FuncError::ExactlyXArgs(
+    let element = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
         2,
     ))?;
-    let element = args.get(1).ok_or(FuncError::ExactlyXArgs(
+    let list = args.get(1).ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
         2,
     ))?;
 
     match list {
         Value::Array(arr) => {
-            let element_key = format!("{:?}", element);
-            let found = arr.iter().any(|item| format!("{:?}", item) == element_key);
+            let found = equality_key(element).is_some_and(|element| {
+                arr.iter()
+                    .any(|item| equality_key(item).as_ref() == Some(&element))
+            });
             Ok(Value::Bool(found))
         }
+        Value::Nil | Value::NoValue => Ok(Value::Bool(false)),
         _ => Err(FuncError::Generic(
-            "First argument must be an array".to_string(),
+            "Second argument must be an array".to_string(),
         )),
     }
 }
@@ -273,7 +320,8 @@ pub fn must_has(args: &[Value]) -> Result<Value, FuncError> {
     has(args)
 }
 
-/// Remove nil/empty values from list
+/// Remove empty values from a list: nil, `false`, zero and whatever has no elements,
+/// as Sprig's `empty` sees it.
 pub fn compact(args: &[Value]) -> Result<Value, FuncError> {
     let list = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
@@ -284,7 +332,8 @@ pub fn compact(args: &[Value]) -> Result<Value, FuncError> {
         Value::Array(arr) => {
             let result: Vec<Value> = arr
                 .iter()
-                .filter(|item| !crate::utils::is_absent_or_nil(item))
+                // Despite its name this answers whether a value is empty.
+                .filter(|item| !crate::helm_functions::value_is_truthy(item))
                 .cloned()
                 .collect();
             Ok(Value::Array(result))
@@ -649,10 +698,10 @@ mod tests {
             Value::Number(2.into()),
             Value::Number(3.into()),
         ]);
-        let result = has(&[list.clone(), Value::Number(2.into())]).unwrap();
+        let result = has(&[Value::Number(2.into()), list.clone()]).unwrap();
         assert_eq!(result, Value::Bool(true));
 
-        let result = has(&[list, Value::Number(5.into())]).unwrap();
+        let result = has(&[Value::Number(5.into()), list]).unwrap();
         assert_eq!(result, Value::Bool(false));
     }
 

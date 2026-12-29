@@ -26,7 +26,8 @@ const TOO_LARGE: usize = 1_000_000;
 /// the output, which is what a Go template produces and therefore what this produces.
 pub fn sprintf(format: &str, args: &[Value]) -> String {
     let chars: Vec<char> = format.chars().collect();
-    let mut out = String::with_capacity(format.len());
+    // Not sized from the format: a long one can render to a few bytes.
+    let mut out = String::new();
     let mut at = 0;
     // The next argument to consume, and whether an explicit `[n]` was ever used --
     // Go leaves leftover arguments unreported once a format has reordered them.

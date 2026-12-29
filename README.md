@@ -170,7 +170,7 @@ fn main() {
     // The Helm function set: 150 functions, including the pipeline staples.
     assert_eq!(render("{{ .name | upper | quote }}"), "\"WEB\"");
     assert_eq!(render("{{ .ports | first }}"), "80");
-    assert_eq!(render("{{ toYaml .ports }}"), "- 80\n- 443\n");
+    assert_eq!(render("{{ toYaml .ports }}"), "- 80\n- 443");
     assert_eq!(
         render(r#"{{ "hello" | sha256sum | trunc 8 }}"#),
         "2cf24dba"

@@ -29,10 +29,39 @@ be brought down by a short template.
     not how many are kept. The new `Limits::held_bytes` (256 MiB by default) limits
     what variables, arguments and dot hold together. **A render that keeps more than
     that of its context data at once now needs a higher limit.**
+-   Parsing held several hundred bytes of memory per byte of source; it now holds about
+    a quarter of that. The source length is still not limited.
+-   Hexadecimal float literals and fields on nested parentheses took quadratic or worse
+    time to parse.
+-   `printf` kept as much memory reserved as its format was long, which `held_bytes`
+    did not see, and the result of a function stored in a value escaped the check on
+    nesting depth.
+-   The deadline was not checked between actions that neither loop nor call.
+-   `quote` did not escape, so a value holding a quote or a line break could add keys to
+    the YAML or configuration built from it.
+-   `has`, `uniq` and `without` gave random results for maps, so allow and deny lists
+    built on them could not be relied on.
+-   `merge` let defaults override the values they were meant to fill in.
+-   `clean` did not resolve `..`, so a prefix check on its result could be walked out of.
+-   `\d`, `\w`, `\s` and `\b` in regex functions matched all of Unicode: `^\d+$`
+    accepted digits that are not ASCII.
+-   `toJson` did not escape `<`, `>` and `&`, and `toYaml` left strings such as `yes`
+    and `1_000` for a YAML 1.1 reader to take as a boolean or number.
+-   Regex functions could run practically forever inside a single call, out of the
+    deadline's reach. Those walking many matches now have a fixed work budget, 256 MiB
+    plus eight times the text, lifted together with `function_output`.
+-   `genSignedCert` returned certificates that did not verify, and `htpasswd` cut
+    passwords at 72 bytes and accepted a `:` or line break in the user name. All are
+    errors now.
+-   `serde_json` is now at least 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and, for
+    `helm-functions`, `time` at least 0.3.47 (RUSTSEC-2026-0009), which needs Rust 1.88.
+-   Reading a `Value` through serde held hundreds of megabytes for a small, deeply
+    nested document. It is now a single pass; error messages differ.
 
 ### Added
 
 -   `Limits::held_bytes`, `Limits::with_held_bytes` and `ExecError::TooMuchHeld`.
+-   `{{else with}}`.
 
 ### Changed
 
@@ -52,9 +81,40 @@ be brought down by a short template.
 -   `untilStep` counts a partial last step, as Sprig does: `untilStep 0 100001 10` has
     10 001 elements and is refused. A step leading away from the end, as in
     `untilStep 0 100000 -1`, gives an empty list instead of an error.
+-   As in Go: a `{{define}}` or `{{block}}` that holds only white space no longer
+    collides with another of the same name, nor replaces it; `-0.0` is false; a float
+    literal past the largest float is a parse error; `range $a, b` requires a variable
+    after the comma; a parenthesized pipeline given an argument is an error instead of
+    dropping it; and `html`, `js` and `urlquery` print a missing value as
+    `<no value>`, not `<nil>`.
+-   The Helm functions follow Sprig. **Templates that use these render differently:**
+    -   `has` takes `(needle, list)`; `dig` is `dig key... default dict`; `pluck` is
+        `pluck key dict...`.
+    -   `quote`, `squote` and `cat` take any number of arguments and skip nil.
+    -   `merge` and `mustMerge` let the destination win and `mergeOverwrite` the last
+        source, both deeply.
+    -   `camelcase` produces `HttpServer`; `snakecase`, `kebabcase` and `swapcase`
+        match Sprig too.
+    -   `clean`, `base`, `dir`, `ext` and `isAbs` follow Go's `path` package.
+    -   `compact` removes everything empty, including `0`, `false` and `""`.
+    -   `trimPrefix` and `trimSuffix` strip once, `trimAll` uses the whole cutset,
+        `nospace` removes all white space, `initials` no longer upper-cases, and
+        `title` and `untitle` now work.
+    -   `toYaml` sorts keys, writes floats as Helm does and ends without a newline.
+        `toJson` and `toPrettyJson` sort keys and write floats as Go does.
+    -   `get` returns `""` for a missing key; `keys` takes several dictionaries; `keys`
+        and `values` come in key order; `first`, `last`, `rest`, `initial` and their
+        `must` forms return nil for an empty list.
+    -   `regexSplit` splits as Go's `Split` does.
+    -   Generated certificates are valid from now, not 1975, and leaf certificates carry
+        Sprig's key usages.
+-   `genSignedCert` accepts CA keys in PKCS#1 and SEC1 form, and a CA passed as an
+    object from the context.
 
 ### Fixed
 
+-   A float exactly between two shortest forms printed the upper one; it now ends in
+    an even digit, as in Go (`2.9802322387695312e-08`).
 -   An unterminated `\u` or `\U` escape looped forever.
 -   Valid text after an escape was rejected (`"\x41 and more"`), and `\x`, `\u` and `\U`
     could silently misread what followed (`"\x41 x41"`).
@@ -62,6 +122,13 @@ be brought down by a short template.
 -   `\a`, `\v`, octal escapes such as `\101`, and a byte escape in a character constant
     (`'\xff'`) were rejected.
 -   `\x+1` and `'ab'` were accepted.
+-   Numbers read through serde became maps when any crate enabled
+    `serde_json/arbitrary_precision`.
+-   `#[derive(Gtmpl)]` kept the `r#` of raw identifiers, failed on generic structs, and
+    broke where a type named `String` was in scope.
+-   `set` and `unset` are documented as returning a copy; the argument is not changed.
+-   `\Q…\E` and literal `[`, `&&` and `~~` inside a character class are read as Go
+    reads them.
 
 Reported in [#25].
 

@@ -1,7 +1,7 @@
 use lazy_static::lazy_static;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread;
 
 type Pos = usize;
@@ -132,6 +132,9 @@ impl fmt::Display for Item {
     }
 }
 
+/// How many scanned items may wait for the parser.
+const ITEMS_IN_FLIGHT: usize = 1024;
+
 pub struct Lexer {
     last_pos: Pos,                  // position of most recent item returned by nextItem
     items_receiver: Receiver<Item>, // channel of scanned items
@@ -186,14 +189,14 @@ impl Position {
 }
 
 struct LexerStateMachine {
-    input: String,              // the string being scanned
-    state: State,               // the next lexing function to enter
-    pos: Pos,                   // current position in the input
-    start: Pos,                 // start position of this item
-    width: Pos,                 // width of last rune read from input
-    items_sender: Sender<Item>, // channel of scanned items
-    paren_depth: usize,         // nesting depth of ( ) exprs
-    position: Position,         // resolves line/column for emitted items
+    input: String,                  // the string being scanned
+    state: State,                   // the next lexing function to enter
+    pos: Pos,                       // current position in the input
+    start: Pos,                     // start position of this item
+    width: Pos,                     // width of last rune read from input
+    items_sender: SyncSender<Item>, // channel of scanned items
+    paren_depth: usize,             // nesting depth of ( ) exprs
+    position: Position,             // resolves line/column for emitted items
 }
 
 #[derive(Debug)]
@@ -239,7 +242,9 @@ impl Iterator for Lexer {
 
 impl Lexer {
     pub fn new(input: String) -> Lexer {
-        let (tx, rx) = channel();
+        // Bounded, so that the lexer cannot run ahead and queue a token for every
+        // byte of a large template.
+        let (tx, rx) = sync_channel(ITEMS_IN_FLIGHT);
         let mut l = LexerStateMachine {
             input,
             state: State::LexText,

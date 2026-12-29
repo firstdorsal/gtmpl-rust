@@ -98,6 +98,10 @@ use std::time::{Duration, Instant};
 /// during parsing, and a template rejected at 65 is not one anybody wrote by hand.
 /// Parentheses and `{{else if}}` draw on the same budget: without any nested action
 /// that is 96 nested parentheses or 189 `else if` branches.
+///
+/// **The length of a template source** is not limited. Parsing takes on the order of
+/// 100 bytes of memory per byte of source, so a caller that accepts templates from
+/// someone it does not trust caps their length before parsing them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Limits {

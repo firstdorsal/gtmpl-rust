@@ -161,65 +161,55 @@ pub fn read_hexadecimal_float(text: &str) -> HexadecimalFloat {
         hex_digits.push(u32::from(sticky));
     }
 
-    // The mantissa is at least one, so the value is at least 2^exponent, and it is
-    // below 2^(4 * digits + exponent). Both bounds settle the extreme exponents before
-    // any work is done on them.
-    if exponent >= 1025 {
-        return HexadecimalFloat::Illegal;
-    }
-    if 4 * hex_digits.len() as i64 + exponent <= -1075 {
-        return HexadecimalFloat::Value(zero);
-    }
-
-    // Least significant decimal digit first.
-    let mut decimal: Vec<u8> = vec![0];
-    for digit in &hex_digits {
-        multiply_and_add(&mut decimal, 16, *digit);
-    }
-    let decimal_exponent = if exponent >= 0 {
-        for _ in 0..exponent {
-            multiply_and_add(&mut decimal, 2, 0);
-        }
-        0
-    } else {
-        for _ in 0..-exponent {
-            multiply_and_add(&mut decimal, 5, 0);
-        }
-        exponent
-    };
-
-    let mut exact = String::with_capacity(decimal.len() + 8);
-    if negative {
-        exact.push('-');
-    }
-    // `decimal` is non-zero here: an all-zero mantissa returned above, and multiplying
-    // a non-zero value by 16, 2 or 5 cannot reach zero.
-    for digit in decimal.iter().rev().skip_while(|digit| **digit == 0) {
-        exact.push((b'0' + digit) as char);
-    }
-    exact.push('e');
-    exact.push_str(&decimal_exponent.to_string());
-
-    match exact.parse::<f64>() {
+    // At most 21 digits, so this fits.
+    let mantissa = hex_digits
+        .iter()
+        .fold(0u128, |mantissa, digit| mantissa << 4 | u128::from(*digit));
+    match round_to_f64(mantissa, exponent) {
+        Some(value) if negative => HexadecimalFloat::Value(-value),
+        Some(value) => HexadecimalFloat::Value(value),
         // An overflow is a range error in Go, which reports it as a bad literal.
-        Ok(value) if value.is_finite() => HexadecimalFloat::Value(value),
-        _ => HexadecimalFloat::Illegal,
+        None => HexadecimalFloat::Illegal,
     }
 }
 
-/// `decimal = decimal * factor + addend`, on decimal digits held least significant
-/// first.
-fn multiply_and_add(decimal: &mut Vec<u8>, factor: u32, addend: u32) {
-    let mut carry = addend;
-    for digit in decimal.iter_mut() {
-        let product = u32::from(*digit) * factor + carry;
-        *digit = (product % 10) as u8;
-        carry = product / 10;
+/// `mantissa * 2^exponent`, rounded half to even as Go rounds it, or `None` if that
+/// is past the largest float. `mantissa` must not be zero.
+fn round_to_f64(mantissa: u128, exponent: i64) -> Option<f64> {
+    let bits = i64::from(128 - mantissa.leading_zeros());
+    // The power of two of the leading bit.
+    let magnitude = exponent.saturating_add(bits - 1);
+    if magnitude > 1023 {
+        return None;
     }
-    while carry > 0 {
-        decimal.push((carry % 10) as u8);
-        carry /= 10;
+    // A normal float keeps 53 bits, a subnormal one fewer the smaller it is.
+    let kept = 53 - (-1022 - magnitude).max(0);
+    if kept < 0 {
+        return Some(0.0);
     }
+    let dropped = bits - kept;
+    let (rounded, scale) = if dropped <= 0 {
+        (mantissa, exponent)
+    } else {
+        let quotient = mantissa.checked_shr(dropped as u32).unwrap_or(0);
+        let rest = mantissa - quotient.checked_shl(dropped as u32).unwrap_or(0);
+        let half = 1u128 << (dropped - 1);
+        let up = rest > half || (rest == half && quotient & 1 == 1);
+        (quotient + u128::from(up), exponent + dropped)
+    };
+    // At most 2^53, so both factors and their product are exact.
+    let value = rounded as f64 * power_of_two(scale);
+    value.is_finite().then_some(value)
+}
+
+/// `2^exponent` for the exponents a float can carry, `-1074..=1023`.
+fn power_of_two(exponent: i64) -> f64 {
+    let bits = if exponent >= -1022 {
+        ((exponent + 1023) as u64) << 52
+    } else {
+        1u64 << (exponent + 1074)
+    };
+    f64::from_bits(bits)
 }
 
 #[cfg(test)]

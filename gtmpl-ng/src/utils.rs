@@ -1,3 +1,4 @@
+use gtmpl_value_ng::NumberKind;
 use gtmpl_value_ng::Value;
 use std::char;
 
@@ -176,7 +177,12 @@ pub fn is_true(val: &Value) -> bool {
         Value::Map(ref m) => !m.is_empty(),
         Value::Function(_) => true,
         Value::NoValue | Value::Nil => false,
-        Value::Number(ref n) => n.as_u64().map(|u| u != 0).unwrap_or_else(|| true),
+        Value::Number(ref n) => match n.kind() {
+            NumberKind::Signed(signed) => signed != 0,
+            NumberKind::Unsigned(unsigned) => unsigned != 0,
+            // `-0.0` is zero too.
+            NumberKind::Float(float) => float != 0.0,
+        },
     }
 }
 

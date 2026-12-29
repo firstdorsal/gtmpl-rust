@@ -301,7 +301,7 @@ fn sprint(function: &str, args: &[Value]) -> Result<String, FuncError> {
 fn sprint_printable(function: &str, args: &[Value]) -> Result<String, FuncError> {
     sprint_shown(function, args, |value| match value {
         Value::String(text) => Some(Cow::Borrowed(text.as_str())),
-        Value::Nil => Some(Cow::Borrowed("<no value>")),
+        Value::Nil | Value::NoValue => Some(Cow::Borrowed("<no value>")),
         _ => None,
     })
 }

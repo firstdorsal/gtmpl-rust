@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+use crate::error::NodeError;
 use crate::error::ParseError;
 use crate::lexer::{Item, ItemType, Lexer};
 use crate::node::*;
@@ -16,7 +17,9 @@ fn span_from_to(start: Pos, end: Pos) -> usize {
 
 /// A list spans from its first child to the end of its last, which is only known once
 /// appending is done.
-fn finish_list(list: ListNode) -> ListNode {
+fn finish_list(mut list: ListNode) -> ListNode {
+    // Every branch holds a list, so the spare room would add up.
+    list.nodes.shrink_to_fit();
     match list.nodes.last() {
         // A branch's own length stops at its pipeline, so its extent -- which runs
         // through its `{{end}}` -- is what the list has to measure against.
@@ -122,6 +125,11 @@ impl Tree {
             vars: vec![],
             declared: HashMap::new(),
         }
+    }
+
+    /// Whether there is nothing in it but white space, Go's `IsEmptyTree`.
+    pub(crate) fn is_empty(&self) -> Result<bool, NodeError> {
+        self.root.as_ref().map_or(Ok(true), Nodes::is_empty_tree)
     }
 
     fn push_var(&mut self, name: String) {
@@ -289,17 +297,15 @@ impl Parser {
 
     fn add_to_tree_set(&mut self) -> Result<(), ParseError> {
         let tree = self.tree.take().ok_or_else(|| self.error_msg("no tree"))?;
-        if let Some(t) = self.tree_set.get(tree.name.as_str()) {
-            if let Some(ref r) = t.root {
-                match r.is_empty_tree() {
-                    Err(e) => return Err(e.into()),
-                    Ok(false) => {
-                        let err =
-                            format!("template multiple definitions of template {}", tree.name);
-                        return self.error(&err);
-                    }
-                    Ok(true) => {}
+        // Go's `add`: a definition without content gives way to one with, in either
+        // order, and two with content are an error.
+        if let Some(old) = self.tree_set.get(tree.name.as_str()) {
+            if !old.is_empty()? {
+                if tree.is_empty()? {
+                    return Ok(());
                 }
+                let err = format!("template multiple definitions of template {}", tree.name);
+                return self.error(&err);
             }
         }
         self.add_tree(tree.name.clone(), tree);
@@ -487,12 +493,13 @@ impl Parser {
             "action and pipeline start at the same token"
         );
         let len = pipe.len();
-        Ok(Nodes::Action(ActionNode::new(pos, line, col, len, pipe)))
+        Ok(Nodes::Action(Box::new(ActionNode::new(
+            pos, line, col, len, pipe,
+        ))))
     }
 
     fn parse_control(
         &mut self,
-        allow_else_if: bool,
         context: &str,
     ) -> Result<(NodeSpan, PipeNode, ListNode, Option<ListNode>, Pos), ParseError> {
         let vars_len = self
@@ -529,11 +536,23 @@ impl Parser {
         let else_list = match *next.typ() {
             NodeType::End => None,
             NodeType::Else => {
-                if allow_else_if && self.peek_must("else if")?.typ == ItemType::ItemIf {
-                    self.next_must("else if")?;
+                // `else if` belongs to `if`, `else with` to `with`.
+                let chained = match context {
+                    "if" => Some((ItemType::ItemIf, Self::if_control as fn(&mut Self) -> _)),
+                    "with" => Some((ItemType::ItemWith, Self::with_control as fn(&mut Self) -> _)),
+                    _ => None,
+                };
+                let chained = match chained {
+                    Some((keyword, control)) if self.peek_must("else")?.typ == keyword => {
+                        Some(control)
+                    }
+                    _ => None,
+                };
+                if let Some(control) = chained {
+                    self.next_must("else")?;
                     let mut else_list =
                         ListNode::new(next.pos(), next.line(), next.col(), next.len());
-                    else_list.append(self.nested(ELSE_IF_COST, Self::if_control)?);
+                    else_list.append(self.nested(ELSE_IF_COST, control)?);
                     let else_list = finish_list(else_list);
                     // `else if` shares the enclosing `{{end}}`, which the nested `if`
                     // consumed, so the body runs to wherever that one ended.
@@ -557,24 +576,24 @@ impl Parser {
     }
 
     fn if_control(&mut self) -> Result<Nodes, ParseError> {
-        let (span, pipe, list, else_list, body_end) = self.parse_control(true, "if")?;
-        Ok(Nodes::If(IfNode::new_if(
+        let (span, pipe, list, else_list, body_end) = self.parse_control("if")?;
+        Ok(Nodes::If(Box::new(IfNode::new_if(
             span, pipe, list, else_list, body_end,
-        )))
+        ))))
     }
 
     fn range_control(&mut self) -> Result<Nodes, ParseError> {
-        let (span, pipe, list, else_list, body_end) = self.parse_control(false, "range")?;
-        Ok(Nodes::Range(RangeNode::new_range(
+        let (span, pipe, list, else_list, body_end) = self.parse_control("range")?;
+        Ok(Nodes::Range(Box::new(RangeNode::new_range(
             span, pipe, list, else_list, body_end,
-        )))
+        ))))
     }
 
     fn with_control(&mut self) -> Result<Nodes, ParseError> {
-        let (span, pipe, list, else_list, body_end) = self.parse_control(false, "with")?;
-        Ok(Nodes::With(WithNode::new_with(
+        let (span, pipe, list, else_list, body_end) = self.parse_control("with")?;
+        Ok(Nodes::With(Box::new(WithNode::new_with(
             span, pipe, list, else_list, body_end,
-        )))
+        ))))
     }
 
     /// `{{break}}` and `{{continue}}`, which take no arguments and must stand inside a
@@ -608,7 +627,8 @@ impl Parser {
     }
 
     fn else_control(&mut self) -> Result<Nodes, ParseError> {
-        if self.peek_non_space_must("else")?.typ == ItemType::ItemIf {
+        let next = &self.peek_non_space_must("else")?.typ;
+        if matches!(next, ItemType::ItemIf | ItemType::ItemWith) {
             let peek = self.peek_non_space_must("else")?;
             return Ok(Nodes::Else(ElseNode::new(
                 peek.pos,
@@ -643,7 +663,7 @@ impl Parser {
             return self.error(&format!("unexpected {} in {}", end, context));
         }
         self.stop_parse()?;
-        Ok(Nodes::Template(TemplateNode::new(
+        Ok(Nodes::Template(Box::new(TemplateNode::new(
             token.pos,
             token.line,
             token.col,
@@ -651,7 +671,7 @@ impl Parser {
             span_from_to(token.pos, pipe.pos() + pipe.len()),
             PipeOrString::String(name),
             Some(pipe),
-        )))
+        ))))
     }
 
     fn template_control(&mut self) -> Result<Nodes, ParseError> {
@@ -699,9 +719,9 @@ impl Parser {
             }
             (None, _) => token_len,
         };
-        Ok(Nodes::Template(TemplateNode::new(
+        Ok(Nodes::Template(Box::new(TemplateNode::new(
             token.pos, token.line, token.col, len, name, pipe,
-        )))
+        ))))
     }
 
     fn pipeline(&mut self, context: &str) -> Result<PipeNode, ParseError> {
@@ -749,7 +769,15 @@ impl Parser {
                     if next.typ == ItemType::ItemChar && next.val == "," {
                         if context == "range" && decl.len() < 2 {
                             token = self.next_non_space_must("variable")?;
-                            continue;
+                            // Go: "range can only initialize variables".
+                            match token.typ {
+                                ItemType::ItemVariable => continue,
+                                // `{{range $a, }}` is left to the pipeline check.
+                                ItemType::ItemRightDelim | ItemType::ItemRightParen => {
+                                    self.backup(token);
+                                }
+                                _ => return self.error("range can only initialize variables"),
+                            }
                         }
                         return self.error(&format!("too many declarations in {}", context));
                     }
@@ -768,6 +796,8 @@ impl Parser {
             match token.typ {
                 ItemType::ItemRightDelim | ItemType::ItemRightParen => {
                     self.check_pipeline(&mut pipe, context)?;
+                    pipe.cmds.shrink_to_fit();
+                    pipe.decl.shrink_to_fit();
                     // Span to the end of the last command, so the delimiter and any
                     // trailing space stay out of it. `check_pipeline` has already
                     // rejected an empty pipeline.
@@ -855,6 +885,8 @@ impl Parser {
         if cmd.args.is_empty() {
             return self.error("empty command");
         }
+        // Most commands have one operand, and a fresh `Vec` reserves four.
+        cmd.args.shrink_to_fit();
         if let Some(last) = cmd.args.last() {
             let end = last.extent();
             cmd = cmd.finish(end);
@@ -903,15 +935,24 @@ impl Parser {
                         chain_end = field.pos + field.val.len();
                         chain.add(&field.val);
                     }
-                    let chain_str = chain.to_string();
                     let chain = chain.finish(chain_end);
                     let chain_len = chain.len();
                     let n = match typ {
+                        // Rendered only for these two: doing it for a `Chain` as
+                        // well would re-render the whole nest at every level of it.
                         NodeType::Field => Nodes::Field(FieldNode::new(
-                            base_pos, base_line, base_col, chain_len, &chain_str,
+                            base_pos,
+                            base_line,
+                            base_col,
+                            chain_len,
+                            &chain.to_string(),
                         )),
                         NodeType::Variable => Nodes::Variable(VariableNode::new(
-                            base_pos, base_line, base_col, chain_len, &chain_str,
+                            base_pos,
+                            base_line,
+                            base_col,
+                            chain_len,
+                            &chain.to_string(),
                         )),
                         _ => Nodes::Chain(chain),
                     };
@@ -961,7 +1002,7 @@ impl Parser {
                 match NumberNode::new(
                     token.pos, token.line, token.col, token_len, token.val, &token.typ,
                 ) {
-                    Ok(n) => Nodes::Number(n),
+                    Ok(n) => Nodes::Number(Box::new(n)),
                     Err(e) => return self.error(&e.to_string()),
                 }
             }
@@ -987,9 +1028,9 @@ impl Parser {
             }
             ItemType::ItemString | ItemType::ItemRawString => {
                 if let Some(s) = unquote_str(&token.val) {
-                    Nodes::String(StringNode::new(
+                    Nodes::String(Box::new(StringNode::new(
                         token.pos, token.line, token.col, token_len, token.val, s,
-                    ))
+                    )))
                 } else {
                     return self.error(&format!("unable to unqote string: {}", token.val));
                 }

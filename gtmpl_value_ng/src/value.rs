@@ -75,13 +75,12 @@ impl fmt::Display for Function {
 
 /// Represents a gtmpl value.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]
 pub enum Value {
     /// A value that is not there at all, which is how Go renders a missing field.
     /// It writes as `null`, but absence is not something a document can state, so
     /// reading `null` back gives [`Value::Nil`].
-    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     NoValue,
     Nil,
     Bool(bool),
@@ -89,7 +88,6 @@ pub enum Value {
     /// A struct's fields, as `#[derive(Gtmpl)]` produces. It has the same shape as
     /// [`Value::Map`] and writes as one; only its provenance differs, and a document
     /// cannot carry that, so reading a map back gives `Map`.
-    #[cfg_attr(feature = "serde", serde(skip_deserializing))]
     Object(HashMap<String, Value>),
     Map(HashMap<String, Value>),
     Array(Vec<Value>),
@@ -97,6 +95,139 @@ pub enum Value {
     #[cfg_attr(feature = "serde", serde(skip))]
     Function(Function),
     Number(Number),
+}
+
+/// The key under which `serde_json` hands over a number as a one-entry map, holding
+/// its digits as a string. It does that for every number read from text once any crate
+/// in the build turns its `arbitrary_precision` feature on.
+#[cfg(feature = "serde")]
+const SERDE_JSON_NUMBER: &str = "$serde_json::private::Number";
+
+/// Written by hand rather than derived as `untagged`: that buffers the whole input
+/// before trying the variants and then buffers it again at every level of nesting, so
+/// a small but deeply nested document took hundreds of megabytes to read. A document
+/// says what each value is, so one pass is enough. How deep it may nest is for the
+/// format to limit, as `serde_json` does.
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for Value {
+    fn deserialize<D>(deserializer: D) -> Result<Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+#[cfg(feature = "serde")]
+struct ValueVisitor;
+
+#[cfg(feature = "serde")]
+impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("null, a boolean, a number, a string, an array or a map with string keys")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Nil)
+    }
+
+    fn visit_none<E>(self) -> Result<Value, E> {
+        Ok(Value::Nil)
+    }
+
+    fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
+        Ok(Value::Bool(b))
+    }
+
+    fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
+        Ok(Value::Number(Number::unsigned(n)))
+    }
+
+    fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
+        Ok(Value::Number(match u64::try_from(n) {
+            Ok(n) => Number::unsigned(n),
+            Err(_) => Number::signed(n),
+        }))
+    }
+
+    fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
+        Ok(Value::Number(Number::float(n)))
+    }
+
+    fn visit_str<E>(self, s: &str) -> Result<Value, E> {
+        Ok(Value::String(s.to_owned()))
+    }
+
+    fn visit_string<E>(self, s: String) -> Result<Value, E> {
+        Ok(Value::String(s))
+    }
+
+    fn visit_bytes<E: serde::de::Error>(self, bytes: &[u8]) -> Result<Value, E> {
+        match std::str::from_utf8(bytes) {
+            Ok(s) => self.visit_str(s),
+            Err(_) => Err(E::invalid_value(serde::de::Unexpected::Bytes(bytes), &self)),
+        }
+    }
+
+    /// Refused, where the default would pass it on as a string.
+    fn visit_char<E: serde::de::Error>(self, c: char) -> Result<Value, E> {
+        Err(E::invalid_type(serde::de::Unexpected::Char(c), &self))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        // The hint is the input's own claim, so it must not size an allocation alone.
+        let mut array = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+        while let Some(item) = seq.next_element()? {
+            array.push(item);
+        }
+        Ok(Value::Array(array))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut entries = HashMap::new();
+        // A key is read as a value first: asking for a `String` would let a format
+        // turn a number into one.
+        while let Some(key) = map.next_key::<Value>()? {
+            let Value::String(key) = key else {
+                return Err(serde::de::Error::custom("a map key has to be a string"));
+            };
+            entries.insert(key, map.next_value()?);
+        }
+        if entries.len() == 1 {
+            if let Some(Value::String(digits)) = entries.get(SERDE_JSON_NUMBER) {
+                return parse_number(digits)
+                    .map(Value::Number)
+                    .ok_or_else(|| serde::de::Error::custom("number out of range"));
+            }
+        }
+        Ok(Value::Map(entries))
+    }
+}
+
+/// Reads the digits of a JSON number into what `serde_json` yields for it without
+/// `arbitrary_precision`: an integer if it fits one, a float otherwise, `-0` included,
+/// and nothing for a magnitude no float holds.
+#[cfg(feature = "serde")]
+fn parse_number(digits: &str) -> Option<Number> {
+    if let Ok(n) = digits.parse() {
+        return Some(Number::unsigned(n));
+    }
+    match digits.parse() {
+        Ok(n) if n < 0 => Some(Number::signed(n)),
+        _ => digits
+            .parse()
+            .ok()
+            .filter(|n: &f64| n.is_finite())
+            .map(Number::float),
+    }
 }
 
 impl Value {
@@ -213,7 +344,7 @@ mod test {
 #[cfg(all(test, feature = "serde"))]
 mod serde_test {
     use super::*;
-    use crate::number::Number;
+    use crate::number::{Number, NumberKind};
 
     fn round_trip(value: Value) -> Value {
         let written = serde_json::to_string(&value)
@@ -265,6 +396,59 @@ mod serde_test {
     fn an_absent_value_writes_as_null_and_reads_back_as_nil() {
         assert_eq!(serde_json::to_string(&Value::NoValue).unwrap(), "null");
         assert_eq!(round_trip(Value::NoValue), Value::Nil);
+    }
+
+    /// What `serde_json` hands over for a number under `arbitrary_precision`, built by
+    /// hand so that it is covered without the feature as well.
+    fn read_number(digits: &str) -> Result<Value, serde::de::value::Error> {
+        use serde::de::value::MapDeserializer;
+        let entry = (SERDE_JSON_NUMBER.to_owned(), digits.to_owned());
+        serde::Deserialize::deserialize(MapDeserializer::new(std::iter::once(entry)))
+    }
+
+    #[test]
+    fn an_arbitrary_precision_number_is_read_as_a_number() {
+        for (digits, kind) in [
+            ("1.5", NumberKind::Float(1.5)),
+            ("1", NumberKind::Unsigned(1)),
+            ("-1", NumberKind::Signed(-1)),
+            ("1e3", NumberKind::Float(1000.0)),
+            ("18446744073709551615", NumberKind::Unsigned(u64::MAX)),
+            (
+                "18446744073709551616",
+                NumberKind::Float(18_446_744_073_709_551_616.0),
+            ),
+        ] {
+            match read_number(digits) {
+                Ok(Value::Number(n)) => assert_eq!(n.kind(), kind, "{}", digits),
+                other => panic!("{} read as {:?}", digits, other),
+            }
+        }
+        match read_number("-0") {
+            Ok(Value::Number(n)) => {
+                assert!(matches!(n.kind(), NumberKind::Float(f) if f.is_sign_negative()))
+            }
+            other => panic!("-0 read as {:?}", other),
+        }
+        assert!(read_number("1e400").is_err());
+    }
+
+    /// Under `--features serde_json/arbitrary_precision`, which CI runs, this is the
+    /// real thing rather than the imitation above.
+    #[test]
+    fn numbers_in_a_document_are_read_as_numbers() {
+        let read: Value = serde_json::from_str(r#"{"a":[1.5,2,-3]}"#).unwrap();
+        assert_eq!(read.to_string(), "map[a:[1.5 2 -3]]");
+        let number: Number = serde_json::from_str("1.5").unwrap();
+        assert_eq!(number.kind(), NumberKind::Float(1.5));
+        assert!(serde_json::from_str::<Number>(r#""1.5""#).is_err());
+    }
+
+    #[test]
+    fn nesting_stays_bounded_by_the_format() {
+        let deep = "[".repeat(100_000);
+        let error = serde_json::from_str::<Value>(&deep).unwrap_err();
+        assert!(error.to_string().contains("recursion limit"), "{}", error);
     }
 
     #[test]

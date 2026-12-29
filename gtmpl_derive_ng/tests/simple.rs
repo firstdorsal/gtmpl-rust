@@ -188,3 +188,117 @@ fn a_field_that_cannot_be_cloned_still_converts() {
         ))
     );
 }
+
+#[test]
+fn a_raw_identifier_is_named_without_its_prefix() {
+    #[derive(Gtmpl)]
+    struct Foo {
+        r#type: u8,
+    }
+
+    let fields = fields(Value::from(Foo { r#type: 1 }));
+    assert_eq!(fields.get("type"), Some(&Value::from(1u8)));
+    assert_eq!(fields.len(), 1);
+}
+
+/// The generated code must mean the standard library's items whatever the deriving
+/// module calls its own.
+#[test]
+fn types_in_scope_do_not_capture_the_generated_code() {
+    mod shadowed {
+        #![allow(dead_code)]
+        use gtmpl_derive_ng::Gtmpl;
+
+        pub struct String;
+        pub struct HashMap;
+        pub trait From {}
+        pub trait Into {}
+
+        #[derive(Gtmpl)]
+        pub struct Foo {
+            pub bar: u8,
+        }
+    }
+
+    let fields = fields(Value::from(shadowed::Foo { bar: 1 }));
+    assert_eq!(fields.get("bar"), Some(&Value::from(1u8)));
+}
+
+#[test]
+fn a_generic_struct_converts() {
+    #[derive(Gtmpl)]
+    struct Foo<'a, T: Clone, U, const N: usize>
+    where
+        U: Copy,
+    {
+        name: &'a str,
+        items: Vec<T>,
+        other: Option<U>,
+    }
+
+    let fields = fields(Value::from(Foo::<_, _, 3> {
+        name: "n",
+        items: vec!["a".to_owned()],
+        other: Some(2u8),
+    }));
+    assert_eq!(fields.get("name"), Some(&Value::from("n")));
+    assert_eq!(
+        fields.get("items"),
+        Some(&Value::Array(vec![Value::from("a")]))
+    );
+    assert_eq!(fields.get("other"), Some(&Value::from(2u8)));
+}
+
+#[test]
+fn a_recursive_generic_struct_converts() {
+    #[derive(Gtmpl)]
+    pub struct Node<T> {
+        value: T,
+        children: Vec<Node<T>>,
+    }
+
+    let root = Node {
+        value: 1u8,
+        children: vec![Node {
+            value: 2u8,
+            children: Vec::new(),
+        }],
+    };
+    let fields = fields(Value::from(root));
+    assert_eq!(fields.get("value"), Some(&Value::from(1u8)));
+    assert!(matches!(fields.get("children"), Some(Value::Array(c)) if c.len() == 1));
+}
+
+#[test]
+fn a_public_generic_struct_may_wrap_a_private_type() {
+    mod private {
+        #![deny(warnings)]
+        use gtmpl_derive_ng::Gtmpl;
+        use gtmpl_value_ng::Value;
+
+        struct Wrapper<T>(T);
+
+        impl<T: Into<Value>> From<Wrapper<T>> for Value {
+            fn from(w: Wrapper<T>) -> Value {
+                w.0.into()
+            }
+        }
+
+        #[derive(Gtmpl)]
+        pub struct Foo<T> {
+            inner: Wrapper<T>,
+        }
+
+        pub fn value() -> Value {
+            Foo {
+                inner: Wrapper(1u8),
+            }
+            .into()
+        }
+    }
+
+    assert_eq!(
+        fields(private::value()).get("inner"),
+        Some(&Value::from(1u8))
+    );
+}

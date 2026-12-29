@@ -1,3 +1,4 @@
+use super::lists::equality_key;
 use crate::{FuncError, Value};
 
 /// Convert string to integer
@@ -133,7 +134,9 @@ pub fn deep_equal(args: &[Value]) -> Result<Value, FuncError> {
         2,
     ))?;
 
-    Ok(Value::Bool(val1 == val2))
+    // Not `==`, which tells a `Map` from an `Object` holding the same entries.
+    let equal = equality_key(val1).is_some_and(|key| equality_key(val2) == Some(key));
+    Ok(Value::Bool(equal))
 }
 
 #[cfg(test)]

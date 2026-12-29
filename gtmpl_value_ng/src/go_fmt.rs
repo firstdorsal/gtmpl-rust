@@ -150,7 +150,7 @@ fn decimal_digits(value: f64, significant: Option<usize>, trim: bool) -> (String
         // Rust's formatter panics on a precision above `u16::MAX`, and past
         // `EXACT_DIGITS` there are only zeros, which `%g` drops anyway.
         Some(count) => format!("{:.*e}", count.min(EXACT_DIGITS) - 1, value),
-        None => format!("{:e}", value),
+        None => shortest(value),
     };
     let (mantissa, exponent) = formatted
         .split_once('e')
@@ -163,6 +163,26 @@ fn decimal_digits(value: f64, significant: Option<usize>, trim: bool) -> (String
         digits.truncate(kept);
     }
     (digits, exponent)
+}
+
+/// The shortest `LowerExp` form that reads back as `value`.
+///
+/// Where the value lies exactly between two such forms, Rust's formatter takes the
+/// upper one and Go the one ending in an even digit, which is what rounding to the same
+/// number of digits gives.
+fn shortest(value: f64) -> String {
+    let shortest = format!("{:e}", value);
+    let digits = shortest
+        .bytes()
+        .take_while(|byte| *byte != b'e')
+        .filter(u8::is_ascii_digit)
+        .count();
+    let rounded = format!("{:.*e}", digits.saturating_sub(1), value);
+    if rounded.parse() == Ok(value) {
+        rounded
+    } else {
+        shortest
+    }
 }
 
 /// `d.ddde±dd`, with the exponent signed and at least two digits wide, as Go writes it.
@@ -290,6 +310,11 @@ mod test {
             (-2.5, "-2.5"),
             (1.0 / 3.0, "0.3333333333333333"),
             (999999.5, "999999.5"),
+            // Exactly between two shortest forms: the even digit, not the upper one.
+            (
+                f64::from_bits(0x3e60_0000_0000_0000),
+                "2.9802322387695312e-08",
+            ),
             (0.0, "0"),
             (-0.0, "-0"),
             (f64::INFINITY, "+Inf"),

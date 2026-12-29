@@ -23,7 +23,7 @@ macro_rules! nodes {
         // kinds keep mirroring Go's node taxonomy one to one.
         #[allow(dead_code)]
         pub enum Nodes {
-            $($name($node),)*
+            $($name(<$node as Stored>::In),)*
         }
 
         impl Display for Nodes {
@@ -63,6 +63,47 @@ macro_rules! nodes {
         }
     }
 }
+
+/// How a node sits in its variant of [`Nodes`]. The large ones are boxed, so that
+/// every other node of a list does not take as much room as the largest.
+pub trait Stored {
+    type In;
+}
+
+macro_rules! inline {
+    ($($node:ident),*) => {
+        $(impl Stored for $node {
+            type In = $node;
+        })*
+    };
+}
+
+macro_rules! boxed {
+    ($($node:ident),*) => {
+        $(impl Stored for $node {
+            type In = Box<$node>;
+        })*
+    };
+}
+
+inline!(
+    ListNode,
+    TextNode,
+    PipeNode,
+    CommandNode,
+    IdentifierNode,
+    VariableNode,
+    DotNode,
+    NilNode,
+    FieldNode,
+    ChainNode,
+    BoolNode,
+    EndNode,
+    ElseNode,
+    BreakNode,
+    ContinueNode
+);
+boxed!(ActionNode, NumberNode, StringNode, BranchNode, TemplateNode);
 
 nodes!(
     ListNode,
@@ -202,7 +243,8 @@ impl Nodes {
     pub fn is_empty_tree(&self) -> Result<bool, NodeError> {
         match *self {
             Nodes::List(ref n) => n.is_empty_tree(),
-            Nodes::Text(ref n) => Ok(n.text.is_empty()),
+            // Go counts a text of white space alone as empty.
+            Nodes::Text(ref n) => Ok(n.text.trim().is_empty()),
             Nodes::Action(_)
             | Nodes::If(_)
             | Nodes::Range(_)
@@ -851,8 +893,10 @@ impl NumberNode {
                         None => return Err(NodeError::IllegalNumberSyntax(text)),
                     };
                     match stripped.parse::<f64>() {
-                        Ok(parsed) => parsed,
-                        Err(_) => return Err(NodeError::IllegalNumberSyntax(text)),
+                        // Go refuses a literal no float can hold, where Rust
+                        // reads infinity.
+                        Ok(parsed) if parsed.is_finite() => parsed,
+                        _ => return Err(NodeError::IllegalNumberSyntax(text)),
                     }
                 };
 
@@ -1138,6 +1182,13 @@ impl Display for PipeOrString {
 
 #[cfg(test)]
 mod tests {
+    /// A list reserves this much for every node in it, so a large variant makes every
+    /// template expensive to hold.
+    #[test]
+    fn a_node_stays_small() {
+        assert!(std::mem::size_of::<super::Nodes>() <= 128);
+    }
+
     use super::*;
 
     #[test]
