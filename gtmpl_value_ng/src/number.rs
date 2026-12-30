@@ -23,13 +23,14 @@ impl<'de> serde::Deserialize<'de> for Number {
     where
         D: serde::Deserializer<'de>,
     {
-        Ok(Number {
-            n: Num::deserialize(deserializer)?,
-        })
+        match serde::Deserialize::deserialize(deserializer)? {
+            crate::Value::Number(number) => Ok(number),
+            _ => Err(serde::de::Error::custom("expected a number")),
+        }
     }
 }
 
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
 #[cfg_attr(feature = "serde", serde(untagged))]
 #[derive(Copy, Clone, Debug)]
 enum Num {

@@ -10,3 +10,4 @@ Cargo.lock
 
 # Local planning and review notes
 /.plans/
+/.claude/settings.local.json

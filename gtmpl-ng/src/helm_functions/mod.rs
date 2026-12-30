@@ -19,6 +19,7 @@ pub mod regex;
 pub mod string;
 pub mod types;
 pub mod utils;
+mod word_case;
 
 use gtmpl_value_ng::FuncError;
 

@@ -2,6 +2,136 @@
 
 All three crates in this repository share one version and are released together.
 
+## [1.1.0] - 2026-12-29
+
+Update if templates come from a source you do not trust: every release up to 1.0.0 can
+be brought down by a short template.
+
+### Security
+
+-   A deeply nested template overflowed the stack, which aborts the process: parentheses
+    and `{{else if}}` chains were not counted. They now draw on the same budget as nested
+    actions, which without any of those is 96 parentheses or 189 `else if` branches, and
+    a render that has to evaluate more than 100 branches of one chain
+    fails. A template that nests many actions and
+    uses these inside them may now be refused.
+-   These panicked: `printf` with a large `%U` precision or a `%g` precision near the
+    limit, `untilStep` near the ends of the number range, an unterminated escape such as
+    `'\x'`, and, in builds with overflow checks, `trunc` with the smallest integer. In
+    builds without overflow checks `untilStep` ran the memory out instead.
+-   These ran the memory out: `printf` with many wide verbs or a wide verb on a list,
+    `regexReplaceAll` and its variants, and `fromYaml` with aliases. Their output is now
+    held to `Limits::function_output`.
+-   `print`, `println`, `cat`, and `html`, `js` and `urlquery` for their joined input,
+    built many times the limit before refusing it. They now stop while building.
+-   `printf` with many `%[` took quadratic time, as did a template with many variables.
+-   Copies of a large value ran the memory out: `function_output` limits each value,
+    not how many are kept. The new `Limits::held_bytes` (256 MiB by default) limits
+    what variables, arguments and dot hold together. **A render that keeps more than
+    that of its context data at once now needs a higher limit.**
+-   Parsing held several hundred bytes of memory per byte of source; it now holds about
+    a quarter of that. The source length is still not limited.
+-   Hexadecimal float literals and fields on nested parentheses took quadratic or worse
+    time to parse.
+-   `printf` kept as much memory reserved as its format was long, which `held_bytes`
+    did not see, and the result of a function stored in a value escaped the check on
+    nesting depth.
+-   The deadline was not checked between actions that neither loop nor call.
+-   `quote` did not escape, so a value holding a quote or a line break could add keys to
+    the YAML or configuration built from it.
+-   `has`, `uniq` and `without` gave random results for maps, so allow and deny lists
+    built on them could not be relied on.
+-   `merge` let defaults override the values they were meant to fill in.
+-   `clean` did not resolve `..`, so a prefix check on its result could be walked out of.
+-   `\d`, `\w`, `\s` and `\b` in regex functions matched all of Unicode: `^\d+$`
+    accepted digits that are not ASCII.
+-   `toJson` did not escape `<`, `>` and `&`, and `toYaml` left strings such as `yes`
+    and `1_000` for a YAML 1.1 reader to take as a boolean or number.
+-   Regex functions could run practically forever inside a single call, out of the
+    deadline's reach. Those walking many matches now have a fixed work budget, 256 MiB
+    plus eight times the text, lifted together with `function_output`.
+-   `genSignedCert` returned certificates that did not verify, and `htpasswd` cut
+    passwords at 72 bytes and accepted a `:` or line break in the user name. All are
+    errors now.
+-   `serde_json` is now at least 1.0.157 (RUSTSEC-2026-0649, -0650, -0659) and, for
+    `helm-functions`, `time` at least 0.3.47 (RUSTSEC-2026-0009), which needs Rust 1.88.
+-   Reading a `Value` through serde held hundreds of megabytes for a small, deeply
+    nested document. It is now a single pass; error messages differ.
+
+### Added
+
+-   `Limits::held_bytes`, `Limits::with_held_bytes` and `ExecError::TooMuchHeld`.
+-   `{{else with}}`.
+
+### Changed
+
+-   Raw strings are taken literally, as in Go: `` `a\n` `` is a backslash and an `n`, not
+    a line break, and a carriage return in them is dropped. **A template that relied on
+    escapes inside backquotes renders differently.**
+-   `regexReplaceAll` and its variants take `regex, text, replacement`, as in Sprig and
+    Helm; they took the replacement before the text. **A template written for the old
+    order renders differently.**
+-   `regexReplaceAllLiteral` and `mustRegexReplaceAllLiteral` no longer expand `$`.
+-   `printf`, `print`, `println`, `cat`, `regexReplaceAll*`, and `html`, `js` and
+    `urlquery` for their input, report an output past the limit as
+    `FuncError::TooMuchOutput` under their own name. It was
+    `ExecError::ValueTooLarge`.
+-   The public `gtmpl_ng::funcs` functions among these apply the default limit when
+    called outside a render.
+-   `untilStep` counts a partial last step, as Sprig does: `untilStep 0 100001 10` has
+    10 001 elements and is refused. A step leading away from the end, as in
+    `untilStep 0 100000 -1`, gives an empty list instead of an error.
+-   As in Go: a `{{define}}` or `{{block}}` that holds only white space no longer
+    collides with another of the same name, nor replaces it; `-0.0` is false; a float
+    literal past the largest float is a parse error; `range $a, b` requires a variable
+    after the comma; a parenthesized pipeline given an argument is an error instead of
+    dropping it; and `html`, `js` and `urlquery` print a missing value as
+    `<no value>`, not `<nil>`.
+-   The Helm functions follow Sprig. **Templates that use these render differently:**
+    -   `has` takes `(needle, list)`; `dig` is `dig key... default dict`; `pluck` is
+        `pluck key dict...`.
+    -   `quote`, `squote` and `cat` take any number of arguments and skip nil.
+    -   `merge` and `mustMerge` let the destination win and `mergeOverwrite` the last
+        source, both deeply.
+    -   `camelcase` produces `HttpServer`; `snakecase`, `kebabcase` and `swapcase`
+        match Sprig too.
+    -   `clean`, `base`, `dir`, `ext` and `isAbs` follow Go's `path` package.
+    -   `compact` removes everything empty, including `0`, `false` and `""`.
+    -   `trimPrefix` and `trimSuffix` strip once, `trimAll` uses the whole cutset,
+        `nospace` removes all white space, `initials` no longer upper-cases, and
+        `title` and `untitle` now work.
+    -   `toYaml` sorts keys, writes floats as Helm does and ends without a newline.
+        `toJson` and `toPrettyJson` sort keys and write floats as Go does.
+    -   `get` returns `""` for a missing key; `keys` takes several dictionaries; `keys`
+        and `values` come in key order; `first`, `last`, `rest`, `initial` and their
+        `must` forms return nil for an empty list.
+    -   `regexSplit` splits as Go's `Split` does.
+    -   Generated certificates are valid from now, not 1975, and leaf certificates carry
+        Sprig's key usages.
+-   `genSignedCert` accepts CA keys in PKCS#1 and SEC1 form, and a CA passed as an
+    object from the context.
+
+### Fixed
+
+-   A float exactly between two shortest forms printed the upper one; it now ends in
+    an even digit, as in Go (`2.9802322387695312e-08`).
+-   An unterminated `\u` or `\U` escape looped forever.
+-   Valid text after an escape was rejected (`"\x41 and more"`), and `\x`, `\u` and `\U`
+    could silently misread what followed (`"\x41 x41"`).
+-   A quote after an escaped backslash (`"C:\\"`) was read as escaped.
+-   `\a`, `\v`, octal escapes such as `\101`, and a byte escape in a character constant
+    (`'\xff'`) were rejected.
+-   `\x+1` and `'ab'` were accepted.
+-   Numbers read through serde became maps when any crate enabled
+    `serde_json/arbitrary_precision`.
+-   `#[derive(Gtmpl)]` kept the `r#` of raw identifiers, failed on generic structs, and
+    broke where a type named `String` was in scope.
+-   `set` and `unset` are documented as returning a copy; the argument is not changed.
+-   `\Q…\E` and literal `[`, `&&` and `~~` inside a character class are read as Go
+    reads them.
+
+Reported in [#25].
+
 ## [1.0.0] - 2026-10-12
 
 A template is not always written by the program that renders it. When it can arrive
@@ -564,3 +694,5 @@ below were taken from Go 1.26.6 rendering the equivalent input.
 ### Changed
 - Move from `String` to `thiserror` for errors
 - `Context::from` returns `Context` instead of `Result`
+
+[#25]: https://github.com/firstdorsal/gtmpl-rust/issues/25

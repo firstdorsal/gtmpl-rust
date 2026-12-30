@@ -78,6 +78,20 @@ pub fn htpasswd(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
     let password = password.to_string();
 
+    // A `:` ends the name in the file format and a line break ends the entry, so either
+    // would write an entry for another user.
+    if username.contains([':', '\r', '\n']) {
+        return Err(FuncError::Generic(
+            "htpasswd: a username must not contain ':' or a line break".to_string(),
+        ));
+    }
+    // bcrypt reads no further, so everything after would be accepted whatever it says.
+    if password.len() > 72 {
+        return Err(FuncError::Generic(
+            "htpasswd: a password must not be longer than 72 bytes".to_string(),
+        ));
+    }
+
     let hashed = bcrypt::hash(password, DEFAULT_COST)
         .map_err(|_| FuncError::Generic("Invalid password".to_string()))?;
     Ok(Value::from(format!("{}:{}", username, hashed)))

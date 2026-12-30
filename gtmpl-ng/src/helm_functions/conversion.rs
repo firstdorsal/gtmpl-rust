@@ -2,6 +2,14 @@ use crate::Value;
 use gtmpl_value_ng::NumberKind;
 use std::collections::HashMap;
 
+/// The entries in key order: a `HashMap` iterates differently every time, and the
+/// serializers write entries in the order they are inserted.
+fn sorted(entries: &HashMap<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    let mut entries: Vec<_> = entries.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries.into_iter()
+}
+
 pub fn gtmpl_value_to_serde_yaml_value(value: &Value) -> anyhow::Result<serde_yaml_neo::Value> {
     Ok(match value {
         Value::Nil => serde_yaml_neo::Value::Null,
@@ -24,7 +32,7 @@ pub fn gtmpl_value_to_serde_yaml_value(value: &Value) -> anyhow::Result<serde_ya
         }
         Value::Object(o) => {
             let mut object = serde_yaml_neo::Mapping::new();
-            for (k, v) in o {
+            for (k, v) in sorted(o) {
                 let key = serde_yaml_neo::Value::String(k.clone());
                 object.insert(key, gtmpl_value_to_serde_yaml_value(v)?);
             }
@@ -32,7 +40,7 @@ pub fn gtmpl_value_to_serde_yaml_value(value: &Value) -> anyhow::Result<serde_ya
         }
         Value::Map(m) => {
             let mut object = serde_yaml_neo::Mapping::new();
-            for (k, v) in m {
+            for (k, v) in sorted(m) {
                 let key = serde_yaml_neo::Value::String(k.clone());
                 object.insert(key, gtmpl_value_to_serde_yaml_value(v)?);
             }
@@ -66,14 +74,14 @@ pub fn gtmpl_value_to_serde_json_value(value: &Value) -> anyhow::Result<serde_js
         }
         Value::Object(o) => {
             let mut object = serde_json::Map::new();
-            for (k, v) in o {
+            for (k, v) in sorted(o) {
                 object.insert(k.clone(), gtmpl_value_to_serde_json_value(v)?);
             }
             serde_json::Value::Object(object)
         }
         Value::Map(m) => {
             let mut object = serde_json::Map::new();
-            for (k, v) in m {
+            for (k, v) in sorted(m) {
                 object.insert(k.clone(), gtmpl_value_to_serde_json_value(v)?);
             }
             serde_json::Value::Object(object)

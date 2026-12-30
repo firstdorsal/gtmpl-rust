@@ -1,7 +1,7 @@
 use lazy_static::lazy_static;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
 use std::thread;
 
 type Pos = usize;
@@ -132,6 +132,9 @@ impl fmt::Display for Item {
     }
 }
 
+/// How many scanned items may wait for the parser.
+const ITEMS_IN_FLIGHT: usize = 1024;
+
 pub struct Lexer {
     last_pos: Pos,                  // position of most recent item returned by nextItem
     items_receiver: Receiver<Item>, // channel of scanned items
@@ -160,6 +163,10 @@ impl Position {
         }
     }
 
+    #[expect(
+        clippy::string_slice,
+        reason = "both offsets are earlier values of the lexer's `start`, a character boundary"
+    )]
     /// 1-based line and column of `offset`.
     fn at(&mut self, input: &str, offset: Pos) -> (usize, usize) {
         // Offsets only ever move forward: every caller passes `self.start`, which is
@@ -182,14 +189,14 @@ impl Position {
 }
 
 struct LexerStateMachine {
-    input: String,              // the string being scanned
-    state: State,               // the next lexing function to enter
-    pos: Pos,                   // current position in the input
-    start: Pos,                 // start position of this item
-    width: Pos,                 // width of last rune read from input
-    items_sender: Sender<Item>, // channel of scanned items
-    paren_depth: usize,         // nesting depth of ( ) exprs
-    position: Position,         // resolves line/column for emitted items
+    input: String,                  // the string being scanned
+    state: State,                   // the next lexing function to enter
+    pos: Pos,                       // current position in the input
+    start: Pos,                     // start position of this item
+    width: Pos,                     // width of last rune read from input
+    items_sender: SyncSender<Item>, // channel of scanned items
+    paren_depth: usize,             // nesting depth of ( ) exprs
+    position: Position,             // resolves line/column for emitted items
 }
 
 #[derive(Debug)]
@@ -235,7 +242,9 @@ impl Iterator for Lexer {
 
 impl Lexer {
     pub fn new(input: String) -> Lexer {
-        let (tx, rx) = channel();
+        // Bounded, so that the lexer cannot run ahead and queue a token for every
+        // byte of a large template.
+        let (tx, rx) = sync_channel(ITEMS_IN_FLIGHT);
         let mut l = LexerStateMachine {
             input,
             state: State::LexText,
@@ -268,7 +277,7 @@ impl Drop for Lexer {
 impl Iterator for LexerStateMachine {
     type Item = char;
     fn next(&mut self) -> Option<char> {
-        match self.input[self.pos..].chars().next() {
+        match self.tail(self.pos).chars().next() {
             Some(c) => {
                 self.width = c.len_utf8();
                 self.pos += self.width;
@@ -319,9 +328,25 @@ impl LexerStateMachine {
         c
     }
 
+    /// The input from `at` on. `at` has to be a character boundary, which holds for
+    /// `pos`, `start` and either of them advanced past ASCII delimiters.
+    #[expect(clippy::string_slice, reason = "see the doc comment")]
+    fn tail(&self, at: usize) -> &str {
+        &self.input[at..]
+    }
+
+    /// The text of the item being scanned.
+    #[expect(
+        clippy::string_slice,
+        reason = "`start` and `pos` only move by whole characters and ASCII delimiters"
+    )]
+    fn token(&self) -> &str {
+        &self.input[self.start..self.pos]
+    }
+
     fn emit(&mut self, t: ItemType) {
         let (line, col) = self.position.at(&self.input, self.start);
-        let value = &self.input[self.start..self.pos];
+        let value = self.token();
         self.items_sender
             .send(Item::new(t, self.start, value, line, col))
             .unwrap();
@@ -354,13 +379,13 @@ impl LexerStateMachine {
 
     fn lex_text(&mut self) -> State {
         self.width = 0;
-        let x = self.input[self.pos..].find(LEFT_DELIM);
+        let x = self.tail(self.pos).find(LEFT_DELIM);
         match x {
             Some(x) => {
                 self.pos += x;
                 let ld = self.pos + LEFT_DELIM.len();
-                let trim = if has_left_trim_marker(&self.input[ld..]) {
-                    rtrim_len(&self.input[self.start..self.pos])
+                let trim = if has_left_trim_marker(self.tail(ld)) {
+                    rtrim_len(self.token())
                 } else {
                     0
                 };
@@ -387,12 +412,15 @@ impl LexerStateMachine {
     /// marker, then the delimiter. One definition so the delimiter scan and the
     /// whitespace run cannot disagree about what counts.
     fn at_right_trim_delim(&self, at: usize) -> bool {
-        let rest = &self.input[at..];
-        has_right_trim_marker(rest) && rest[TRIM_MARKER_LEN..].starts_with(RIGHT_DELIM)
+        let rest = self.tail(at);
+        has_right_trim_marker(rest)
+            && rest
+                .get(TRIM_MARKER_LEN..)
+                .is_some_and(|after| after.starts_with(RIGHT_DELIM))
     }
 
     fn at_right_delim(&mut self) -> (bool, bool) {
-        if self.input[self.pos..].starts_with(RIGHT_DELIM) {
+        if self.tail(self.pos).starts_with(RIGHT_DELIM) {
             return (true, false);
         }
         if self.at_right_trim_delim(self.pos) {
@@ -403,9 +431,9 @@ impl LexerStateMachine {
 
     fn lex_left_delim(&mut self) -> State {
         self.pos += LEFT_DELIM.len();
-        let trim = has_left_trim_marker(&self.input[self.pos..]);
+        let trim = has_left_trim_marker(self.tail(self.pos));
         let after_marker = if trim { TRIM_MARKER_LEN } else { 0 };
-        if self.input[(self.pos + after_marker)..].starts_with(LEFT_COMMENT) {
+        if self.tail(self.pos + after_marker).starts_with(LEFT_COMMENT) {
             self.pos += after_marker;
             self.ignore();
             State::LexComment
@@ -420,7 +448,7 @@ impl LexerStateMachine {
 
     fn lex_comment(&mut self) -> State {
         self.pos += LEFT_COMMENT.len();
-        let i = match self.input[self.pos..].find(RIGHT_COMMENT) {
+        let i = match self.tail(self.pos).find(RIGHT_COMMENT) {
             Some(i) => i,
             None => {
                 return self.errorf("unclosed comment");
@@ -441,7 +469,7 @@ impl LexerStateMachine {
         self.pos += RIGHT_DELIM.len();
 
         if trim {
-            self.pos += ltrim_len(&self.input[self.pos..]);
+            self.pos += ltrim_len(self.tail(self.pos));
         }
 
         self.ignore();
@@ -449,7 +477,7 @@ impl LexerStateMachine {
     }
 
     fn lex_right_delim(&mut self) -> State {
-        let trim = has_right_trim_marker(&self.input[self.pos..]);
+        let trim = has_right_trim_marker(self.tail(self.pos));
         if trim {
             self.pos += TRIM_MARKER_LEN;
             self.ignore();
@@ -457,7 +485,7 @@ impl LexerStateMachine {
         self.pos += RIGHT_DELIM.len();
         self.emit(ItemType::ItemRightDelim);
         if trim {
-            self.pos += ltrim_len(&self.input[self.pos..]);
+            self.pos += ltrim_len(self.tail(self.pos));
             self.ignore();
         }
         State::LexText
@@ -508,7 +536,7 @@ impl LexerStateMachine {
                         self.emit(ItemType::ItemPipe);
                         State::LexInsideAction
                     }
-                    '.' => match self.input[self.pos..].chars().next() {
+                    '.' => match self.tail(self.pos).chars().next() {
                         Some('0'..='9') => {
                             self.backup();
                             State::LexNumber
@@ -557,7 +585,7 @@ impl LexerStateMachine {
         if !self.at_terminator() {
             return self.errorf(&format!("bad character {}", c.unwrap_or_default()));
         }
-        let item_type = match &self.input[self.start..self.pos] {
+        let item_type = match self.token() {
             "true" | "false" => ItemType::ItemBool,
             word if KEY.contains_key(word) => (*KEY.get(word).unwrap()).clone(),
             word if word.starts_with('.') => ItemType::ItemField,
@@ -613,7 +641,7 @@ impl LexerStateMachine {
         loop {
             let c = self.next();
             match c {
-                Some('\\') => {
+                Some('\\') if !escaped => {
                     escaped = true;
                     continue;
                 }
@@ -637,7 +665,7 @@ impl LexerStateMachine {
             self.emit(ItemType::ItemNumber);
             State::LexInsideAction
         } else {
-            let msg = &format!("bad number syntax: {}", &self.input[self.start..self.pos]);
+            let msg = &format!("bad number syntax: {}", self.token());
             self.errorf(msg)
         }
     }
@@ -697,7 +725,7 @@ impl LexerStateMachine {
         loop {
             let c = self.next();
             match c {
-                Some('\\') => {
+                Some('\\') if !escaped => {
                     escaped = true;
                     continue;
                 }

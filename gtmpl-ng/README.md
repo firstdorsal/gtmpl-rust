@@ -138,7 +138,8 @@ Behaviour follows Go's `text/template`:
     returns `Result`, and an overflowed stack or a failed allocation aborts rather than
     returning, so a request that would end the process has to be refused rather than
     attempted. By default one `{{ range }}` (and one `until`, `untilStep` or `seq`) runs
-    at most 10 000 iterations, a whole render 1 000 000, output stops at 64 MiB, and one
+    at most 10 000 iterations, a whole render 1 000 000, output stops at 64 MiB, the values kept at once
+    stop at 256 MiB, and one
     `repeat`, `indent` or `rand*` produces at most 1 000 000 characters -- the same line
     `printf` holds on a width or precision. Pass your own through
     `Template::with_limits`, or `Limits::unlimited()` to switch them off; see
@@ -228,6 +229,17 @@ of them is a breaking change.
     (does not restore the trailing zeros Go restores), and `%p` and Go's struct-field
     `%+v`, which have no counterpart here because there are no addresses or struct
     types to show.
+-   **Parsing is bounded.** At most 64 actions may nest, and parentheses and
+    `{{else if}}` draw on the same budget: without any nested action that is 96 nested
+    parentheses or 189 `else if` branches. Go has no such limit because its stacks grow.
+-   **Regex functions use Rust's `regex` crate**, which is close to Go's `regexp` but
+    not the same: it accepts repeated repetition (`a**`) and the `(?x)` flag, and
+    refuses some literal `{` that Go accepts.
+-   **Some escapes are more lenient than in Go:** `\'` in a double-quoted string,
+    `\"` in a character constant, two
+    `\u` escapes forming a surrogate pair, and two byte escapes forming one character
+    in a character constant (`'\xc3\xa9'`) are accepted. A string whose byte escapes
+    do not add up to UTF-8 (`"\xff"`) is refused, because strings here are UTF-8.
 -   **Complex numbers do not exist here.** Go's parser accepts `2i` because Go the
     language has the type; a configuration template has no use for one, and `Value`
     has no variant to hold it.

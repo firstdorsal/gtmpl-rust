@@ -57,31 +57,49 @@ pub fn print(p: &FormatParams, verb: char, val: &Value) -> String {
         // Go applies the verb to each element rather than to the container, so a verb
         // that does not fit marks the offending element: `[1 %!d(string=a)]`.
         Value::Array(ref items) => {
-            let rendered: Vec<String> = items.iter().map(|item| print(p, verb, item)).collect();
-            format!("[{}]", rendered.join(" "))
+            let rendered = items.iter().map(|item| print(p, verb, item));
+            format!("[{}]", join_within_budget(rendered))
         }
         Value::Map(ref entries) | Value::Object(ref entries) => {
             // Go has sorted map keys since 1.12, so the same data prints the same way
             // twice.
             let mut keys: Vec<&String> = entries.keys().collect();
             keys.sort();
-            let rendered: Vec<String> = keys
-                .into_iter()
-                .map(|key| {
-                    format!(
-                        "{}:{}",
-                        print(p, verb, &Value::String(key.clone())),
-                        print(p, verb, &entries[key])
-                    )
-                })
-                .collect();
-            format!("map[{}]", rendered.join(" "))
+            let rendered = keys.into_iter().map(|key| {
+                format!(
+                    "{}:{}",
+                    print(p, verb, &Value::String(key.clone())),
+                    print(p, verb, &entries[key])
+                )
+            });
+            format!("map[{}]", join_within_budget(rendered))
         }
         Value::Function(_) => match verb {
             'v' => pad_text(p, &val.to_string()),
             _ => bad_verb(p, verb, val),
         },
     }
+}
+
+/// Joins rendered elements with spaces, giving up once the result is past
+/// [`Limits::function_output`](crate::Limits::function_output). A width applies to
+/// every element, so a list can ask for gigabytes. What is cut off is already too long
+/// for `printf` to hand out.
+fn join_within_budget(parts: impl Iterator<Item = String>) -> String {
+    let budget = crate::limits::active()
+        .function_output
+        .unwrap_or(usize::MAX);
+    let mut out = String::new();
+    for (index, part) in parts.enumerate() {
+        if index > 0 {
+            out.push(' ');
+        }
+        out.push_str(&part);
+        if out.len() > budget {
+            break;
+        }
+    }
+    out
 }
 
 /// Go's marker for a verb that does not apply: `%!d(string=x)`, or `%!d(<nil>)` for a
@@ -239,6 +257,10 @@ fn pad_string(p: &FormatParams, text: &str) -> String {
 }
 
 /// A string cut to the precision, if one was given.
+#[expect(
+    clippy::string_slice,
+    reason = "the position comes from `char_indices`"
+)]
 fn truncate<'a>(p: &FormatParams, text: &'a str) -> &'a str {
     match p.precision {
         Some(precision) => match text.char_indices().nth(precision) {
@@ -271,7 +293,10 @@ fn pad_with(p: &FormatParams, text: &str, fill: char) -> String {
 fn code_point_notation(p: &FormatParams, value: i128) -> String {
     let scalar = value as i64 as u64;
     let digits = p.precision.unwrap_or(4).max(4);
-    let mut out = format!("U+{:01$X}", scalar, digits);
+    // Padded by hand: the formatter panics on a width above `u16::MAX`.
+    let hex = format!("{scalar:X}");
+    let zeros = "0".repeat(digits.saturating_sub(hex.len()));
+    let mut out = format!("U+{zeros}{hex}");
     if p.sharp {
         if let Some(c) = u32::try_from(scalar).ok().and_then(char::from_u32) {
             if is_printable(c) {

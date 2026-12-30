@@ -26,14 +26,22 @@ const TOO_LARGE: usize = 1_000_000;
 /// the output, which is what a Go template produces and therefore what this produces.
 pub fn sprintf(format: &str, args: &[Value]) -> String {
     let chars: Vec<char> = format.chars().collect();
-    let mut out = String::with_capacity(format.len());
+    // Not sized from the format: a long one can render to a few bytes.
+    let mut out = String::new();
     let mut at = 0;
     // The next argument to consume, and whether an explicit `[n]` was ever used --
     // Go leaves leftover arguments unreported once a format has reordered them.
     let mut arg_index = 0;
     let mut reordered = false;
+    // Searching for a `]` that is not there, once per `%[`, would be quadratic.
+    let last_closing = chars.iter().rposition(|c| *c == ']');
+    // Every verb may pad up to two million characters, so the total is watched too.
+    // `printf` refuses an output past this, which is why stopping early is safe.
+    let budget = crate::limits::active()
+        .function_output
+        .unwrap_or(usize::MAX);
 
-    while at < chars.len() {
+    while at < chars.len() && out.len() <= budget {
         if chars[at] != '%' {
             out.push(chars[at]);
             at += 1;
@@ -64,6 +72,7 @@ pub fn sprintf(format: &str, args: &[Value]) -> String {
         let mut after_index = read_index(
             &chars,
             &mut at,
+            last_closing,
             args.len(),
             &mut arg_index,
             &mut reordered,
@@ -102,6 +111,7 @@ pub fn sprintf(format: &str, args: &[Value]) -> String {
             after_index = read_index(
                 &chars,
                 &mut at,
+                last_closing,
                 args.len(),
                 &mut arg_index,
                 &mut reordered,
@@ -128,6 +138,7 @@ pub fn sprintf(format: &str, args: &[Value]) -> String {
             read_index(
                 &chars,
                 &mut at,
+                last_closing,
                 args.len(),
                 &mut arg_index,
                 &mut reordered,
@@ -184,6 +195,7 @@ pub fn sprintf(format: &str, args: &[Value]) -> String {
 fn read_index(
     chars: &[char],
     at: &mut usize,
+    last_closing: Option<usize>,
     arg_count: usize,
     arg_index: &mut usize,
     reordered: &mut bool,
@@ -201,7 +213,9 @@ fn read_index(
         *good_index = false;
         return false;
     }
-    let closing = chars[*at..].iter().position(|c| *c == ']');
+    let closing = last_closing
+        .filter(|last| *last >= *at)
+        .and_then(|_| chars[*at..].iter().position(|c| *c == ']'));
     let Some(closing) = closing else {
         // No closing bracket: Go steps over the `[` alone and reports BADINDEX.
         *at += 1;

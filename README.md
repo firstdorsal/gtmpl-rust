@@ -170,7 +170,7 @@ fn main() {
     // The Helm function set: 150 functions, including the pipeline staples.
     assert_eq!(render("{{ .name | upper | quote }}"), "\"WEB\"");
     assert_eq!(render("{{ .ports | first }}"), "80");
-    assert_eq!(render("{{ toYaml .ports }}"), "- 80\n- 443\n");
+    assert_eq!(render("{{ toYaml .ports }}"), "- 80\n- 443");
     assert_eq!(
         render(r#"{{ "hello" | sha256sum | trunc 8 }}"#),
         "2cf24dba"
@@ -289,7 +289,8 @@ an ordinary error, and the defaults that make it so are these:
 | `iterations` | 10 000 | one `{{range N}}`, and one `until` / `untilStep` / `seq` |
 | `total_iterations` | 1 000 000 | every loop in the render together, so nesting cannot multiply |
 | `output_bytes` | 64 MiB | what the render writes |
-| `function_output` | 1 000 000 | characters from one `repeat`, `indent` or `rand*` |
+| `function_output` | 1 000 000 | what one function call hands back |
+| `held_bytes` | 256 MiB | the values kept at once: variables, arguments, dot |
 | `deadline` | *none* | how long one render may take — opt-in, see below |
 
 They are sized for templates a human wrote: measured on the author's deployment corpus

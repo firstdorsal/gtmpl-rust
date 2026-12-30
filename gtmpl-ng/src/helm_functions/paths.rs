@@ -1,98 +1,107 @@
-use crate::{FuncError, Value};
-use std::path::Path;
+//! Sprig's path functions, which are Go's `path` package: `/` separated, on every
+//! platform.
 
-/// Get the base name of a path
+use crate::{FuncError, Value};
+
+/// Go's `path.Base`: the last element of a path.
 pub fn base(args: &[Value]) -> Result<Value, FuncError> {
     let path = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let path_str = path.to_string();
-    let path = Path::new(&path_str);
+    let path = path.to_string();
+    let trimmed = path.trim_end_matches('/');
+    let base = match trimmed.rsplit('/').next() {
+        _ if path.is_empty() => ".",
+        // Nothing but slashes.
+        Some("") | None => "/",
+        Some(last) => last,
+    };
 
-    let base_name = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-
-    Ok(Value::String(base_name))
+    Ok(Value::from(base))
 }
 
-/// Get the directory name of a path
+/// Go's `path.Dir`: everything before the last element, cleaned.
 pub fn dir(args: &[Value]) -> Result<Value, FuncError> {
     let path = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let path_str = path.to_string();
-    let path = Path::new(&path_str);
+    let path = path.to_string();
+    let directory = path
+        .rsplit_once('/')
+        .map(|(directory, _)| format!("{directory}/"))
+        .unwrap_or_default();
 
-    let dir_name = path
-        .parent()
-        .and_then(|s| s.to_str())
-        .unwrap_or("")
-        .to_string();
-
-    Ok(Value::String(dir_name))
+    Ok(Value::String(clean_path(&directory)))
 }
 
-/// Clean a path
+/// Go's `path.Clean`: the shortest path naming the same place, by the text alone.
 pub fn clean(args: &[Value]) -> Result<Value, FuncError> {
     let path = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let path_str = path.to_string();
-    let path = Path::new(&path_str);
-
-    // Normalize the path (remove redundant separators, resolve ".")
-    let cleaned = path
-        .components()
-        .fold(std::path::PathBuf::new(), |mut path, component| {
-            match component {
-                std::path::Component::CurDir => {}
-                _ => path.push(component),
-            }
-            path
-        });
-
-    Ok(Value::String(cleaned.to_str().unwrap_or("").to_string()))
+    let path = path.to_string();
+    Ok(Value::String(clean_path(&path)))
 }
 
-/// Get the file extension
+fn clean_path(path: &str) -> String {
+    let rooted = path.starts_with('/');
+    let mut kept: Vec<&str> = Vec::new();
+    for element in path.split('/') {
+        match element {
+            "" | "." => {}
+            ".." => match kept.last() {
+                Some(&last) if last != ".." => {
+                    kept.pop();
+                }
+                // There is nothing above the root.
+                _ if rooted => {}
+                _ => kept.push(element),
+            },
+            _ => kept.push(element),
+        }
+    }
+    let joined = kept.join("/");
+    if rooted {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+/// Go's `path.Ext`: from the last dot of the last element, or nothing.
 pub fn ext(args: &[Value]) -> Result<Value, FuncError> {
     let path = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let path_str = path.to_string();
-    let path = Path::new(&path_str);
-
-    let extension = path
-        .extension()
-        .and_then(|s| s.to_str())
-        .map(|s| format!(".{}", s))
+    let path = path.to_string();
+    let last = path.rsplit('/').next().unwrap_or_default();
+    let extension = last
+        .rsplit_once('.')
+        .map(|(_, extension)| format!(".{extension}"))
         .unwrap_or_default();
 
     Ok(Value::String(extension))
 }
 
-/// Check if path is absolute
+/// Go's `path.IsAbs`: whether the path starts with `/`.
 pub fn is_abs(args: &[Value]) -> Result<Value, FuncError> {
     let path = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let path_str = path.to_string();
-    let path = Path::new(&path_str);
-
-    Ok(Value::Bool(path.is_absolute()))
+    let path = path.to_string();
+    Ok(Value::Bool(path.starts_with('/')))
 }
 
 #[cfg(test)]

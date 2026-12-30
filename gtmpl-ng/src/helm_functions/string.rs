@@ -1,6 +1,9 @@
+use super::word_case;
+use crate::funcs::{printf, refuse_past_output_limit};
 use crate::{FuncError, Value};
 use rand::seq::SliceRandom;
 use rand::Rng;
+use std::collections::HashSet;
 
 pub fn trim(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
@@ -14,7 +17,7 @@ pub fn trim(args: &[Value]) -> Result<Value, FuncError> {
 }
 
 pub fn trim_all(args: &[Value]) -> Result<Value, FuncError> {
-    let character = args
+    let cutset = args
         .first()
         .ok_or(FuncError::ExactlyXArgs(
             "This function requires exactly 2 arguments.".to_string(),
@@ -25,12 +28,10 @@ pub fn trim_all(args: &[Value]) -> Result<Value, FuncError> {
         "This function requires exactly 2 arguments.".to_string(),
         2,
     ))?;
-    let character = character
-        .chars()
-        .next()
-        .ok_or(FuncError::Generic("Invalid character".to_string()))?;
     let value = value.to_string();
-    let value = value.trim_matches(character);
+    // Go's `strings.Trim`: every character of the first argument is trimmed.
+    let cutset: HashSet<char> = cutset.chars().collect();
+    let value = value.trim_matches(|c| cutset.contains(&c));
     Ok(Value::from(value))
 }
 
@@ -45,7 +46,7 @@ pub fn trim_prefix(args: &[Value]) -> Result<Value, FuncError> {
         2,
     ))?;
     let value = value.to_string();
-    let value = value.trim_start_matches(&prefix);
+    let value = value.strip_prefix(&prefix).unwrap_or(&value);
     Ok(Value::from(value))
 }
 
@@ -60,7 +61,7 @@ pub fn trim_suffix(args: &[Value]) -> Result<Value, FuncError> {
         2,
     ))?;
     let value = value.to_string();
-    let value = value.trim_end_matches(&suffix);
+    let value = value.strip_suffix(&suffix).unwrap_or(&value);
     Ok(Value::from(value))
 }
 
@@ -84,6 +85,8 @@ pub fn upper(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(value))
 }
 
+/// Go's `strings.Title`, which is what Sprig's `title` is: the first letter of every
+/// word is put into title case and the rest is left alone.
 pub fn title(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
@@ -91,26 +94,30 @@ pub fn title(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
     let value = value.to_string();
 
-    let words = value.split_whitespace();
-    let mut result = String::new();
-    for word in words {
-        let mut chars = word.chars();
-        let mut first_char = chars.next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        first_char = first_char.to_uppercase().next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        result.push(first_char);
-        for kar in chars {
-            result.push(kar);
+    // A word starts after ASCII punctuation or a space, but not after `_`; outside
+    // ASCII only a space separates.
+    let is_separator = |c: char| {
+        if c.is_ascii() {
+            !(c.is_ascii_alphanumeric() || c == '_')
+        } else {
+            c.is_whitespace()
         }
-        result.push(' ');
-    }
+    };
+    let mut start = true;
+    let result: String = value
+        .chars()
+        .map(|c| {
+            let mapped = if start { word_case::to_title(c) } else { c };
+            start = is_separator(c);
+            mapped
+        })
+        .collect();
 
-    Ok(Value::from(value))
+    Ok(Value::from(result))
 }
 
+/// Sprig's `untitle`: the first letter of every word, as separated by white space, is
+/// put into lower case.
 pub fn untitle(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
@@ -118,24 +125,21 @@ pub fn untitle(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
     let value = value.to_string();
 
-    let words = value.split_whitespace();
-    let mut result = String::new();
-    for word in words {
-        let mut chars = word.chars();
-        let mut first_char = chars.next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        first_char = first_char.to_lowercase().next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        result.push(first_char);
-        for kar in chars {
-            result.push(kar);
-        }
-        result.push(' ');
-    }
+    let mut start = true;
+    let result: String = value
+        .chars()
+        .map(|c| {
+            let mapped = if start {
+                c.to_lowercase().next().unwrap_or(c)
+            } else {
+                c
+            };
+            start = c.is_whitespace();
+            mapped
+        })
+        .collect();
 
-    Ok(Value::from(value))
+    Ok(Value::from(result))
 }
 
 pub fn repeat(args: &[Value]) -> Result<Value, FuncError> {
@@ -166,6 +170,10 @@ pub fn repeat(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(value))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn substr(args: &[Value]) -> Result<Value, FuncError> {
     let start = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 3 arguments.".to_string(),
@@ -217,10 +225,14 @@ pub fn nospace(args: &[Value]) -> Result<Value, FuncError> {
         1,
     ))?;
     let value = value.to_string();
-    let value = value.replace(' ', "");
+    let value: String = value.chars().filter(|c| !c.is_whitespace()).collect();
     Ok(Value::from(value))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     let trunc_index = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
@@ -242,13 +254,14 @@ pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     // If the request exceeds the string length, fall back to the full string
     // (matching Sprig's `trunc` behaviour and avoiding byte-index panics).
     let (lo, hi) = if trunc_index < 0 {
-        let n = (-trunc_index) as usize;
+        // Negating `i64::MIN` overflows, its absolute value does not.
+        let n = usize::try_from(trunc_index.unsigned_abs()).unwrap_or(usize::MAX);
         if n >= value.len() {
             return Ok(Value::from(value));
         }
         (value.len() - n, value.len())
     } else {
-        let n = trunc_index as usize;
+        let n = usize::try_from(trunc_index).unwrap_or(usize::MAX);
         if n >= value.len() {
             return Ok(Value::from(value));
         }
@@ -263,6 +276,10 @@ pub fn trunc(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(&value[lo..hi]))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn abbrev(args: &[Value]) -> Result<Value, FuncError> {
     let max_length = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
@@ -297,6 +314,10 @@ pub fn abbrev(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(out))
 }
 
+#[expect(
+    clippy::string_slice,
+    reason = "checked with `is_char_boundary` just above"
+)]
 pub fn abbrevboth(args: &[Value]) -> Result<Value, FuncError> {
     let left_offset = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 3 arguments.".to_string(),
@@ -356,14 +377,7 @@ pub fn initials(args: &[Value]) -> Result<Value, FuncError> {
     let words = value.split_whitespace();
     let mut result = String::new();
     for word in words {
-        let mut chars = word.chars();
-        let mut first_char = chars.next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        first_char = first_char.to_uppercase().next().ok_or(FuncError::Generic(
-            "Invalid word. Word must have at least one character".to_string(),
-        ))?;
-        result.push(first_char);
+        result.extend(word.chars().next());
     }
     Ok(Value::from(result))
 }
@@ -381,7 +395,11 @@ pub fn rand_alpha(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -404,7 +422,11 @@ pub fn rand_numeric(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b"0123456789".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -428,7 +450,11 @@ pub fn rand_alpha_num(args: &[Value]) -> Result<Value, FuncError> {
     let charset: Vec<u8> =
         b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -451,7 +477,11 @@ pub fn rand_ascii(args: &[Value]) -> Result<Value, FuncError> {
 
     let charset: Vec<u8> = b" !#$%&\'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~".to_vec();
 
-    let length = crate::helm_functions::bounded_count(length as i64, "characters", "rand")?;
+    let length = crate::helm_functions::bounded_count(
+        i64::try_from(length).unwrap_or(i64::MAX),
+        "characters",
+        "rand",
+    )?;
     let generated: String = (0..length)
         .map(|_| {
             let idx = rng.random_range(0..charset.len());
@@ -506,41 +536,52 @@ pub fn has_suffix(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(result))
 }
 
+/// Sprig's `quote`: every argument that is not nil as a double-quoted Go string
+/// (`%q`), joined with spaces.
 pub fn quote(args: &[Value]) -> Result<Value, FuncError> {
-    let value = &args.first().ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 1 argument.".to_string(),
-        1,
-    ))?;
-    let value = value.to_string();
-    let mut result = String::new();
-    result.push('"');
-    result.push_str(&value);
-    result.push('"');
-    Ok(Value::from(result))
+    join_present("quote", args, |arg| {
+        printf(&[Value::from("%q"), Value::String(text_of(arg)?)])
+    })
 }
 
+/// Sprig's `squote`: every argument that is not nil between single quotes, joined with
+/// spaces. Nothing inside is escaped.
 pub fn squote(args: &[Value]) -> Result<Value, FuncError> {
-    let value = &args.first().ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 1 argument.".to_string(),
-        1,
-    ))?;
-    let value = value.to_string();
-    let mut result = String::new();
-    result.push('\'');
-    result.push_str(&value);
-    result.push('\'');
-    Ok(Value::from(result))
+    join_present("squote", args, |arg| {
+        Ok(Value::String(format!("'{}'", text_of(arg)?)))
+    })
 }
 
+/// Sprig's `cat`: every argument that is not nil, joined with spaces.
 pub fn cat(args: &[Value]) -> Result<Value, FuncError> {
-    let mut result = String::new();
-    for arg in args {
-        let arg = arg.to_string();
-        result.push_str(&arg);
+    join_present("cat", args, |arg| Ok(Value::String(text_of(arg)?)))
+}
 
-        result.push(' ');
+/// A value as Go's `%v` writes it.
+fn text_of(value: &Value) -> Result<String, FuncError> {
+    match value {
+        Value::String(s) => Ok(s.clone()),
+        other => Ok(printf(&[Value::from("%v"), other.clone()])?.to_string()),
     }
-    result.pop();
+}
+
+fn join_present(
+    function: &str,
+    args: &[Value],
+    format: impl Fn(&Value) -> Result<Value, FuncError>,
+) -> Result<Value, FuncError> {
+    let mut result = String::new();
+    for (index, arg) in args
+        .iter()
+        .filter(|arg| !crate::utils::is_absent_or_nil(arg))
+        .enumerate()
+    {
+        if index > 0 {
+            result.push(' ');
+        }
+        result.push_str(&format(arg)?.to_string());
+        refuse_past_output_limit(function, result.len())?;
+    }
     Ok(Value::from(result))
 }
 
@@ -566,7 +607,11 @@ pub fn indent(args: &[Value]) -> Result<Value, FuncError> {
 
     let value = value.to_string();
 
-    let indent = crate::helm_functions::bounded_count(indent as i64, "spaces", "indent")?;
+    let indent = crate::helm_functions::bounded_count(
+        i64::try_from(indent).unwrap_or(i64::MAX),
+        "spaces",
+        "indent",
+    )?;
 
     // The spaces multiply per line, so the product is the allocation and has to be
     // judged *before* it: a million spaces onto a value of a hundred thousand
@@ -666,118 +711,52 @@ pub fn plural(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::from(result))
 }
 
-/// Convert string to snake_case
+/// Sprig's `snakecase`, which is `xstrings.ToSnakeCase`.
 pub fn snakecase(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
-    let value = value.to_string();
 
-    let mut result = String::new();
-    let mut prev_is_lower = false;
-
-    for (i, ch) in value.chars().enumerate() {
-        if ch.is_uppercase() {
-            if i > 0 && prev_is_lower {
-                result.push('_');
-            }
-            result.push(ch.to_lowercase().next().unwrap());
-            prev_is_lower = false;
-        } else if ch.is_whitespace() || ch == '-' {
-            result.push('_');
-            prev_is_lower = false;
-        } else {
-            result.push(ch);
-            prev_is_lower = ch.is_lowercase();
-        }
-    }
-
-    Ok(Value::from(result))
+    Ok(Value::from(word_case::to_lower_words(
+        &value.to_string(),
+        '_',
+    )))
 }
 
-/// Convert string to camelCase
+/// Sprig's `camelcase`, which despite its name writes `PascalCase`:
+/// `xstrings.ToPascalCase`.
 pub fn camelcase(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
-    let value = value.to_string();
 
-    let mut result = String::new();
-    let mut capitalize_next = false;
-    let mut first_char = true;
-
-    for ch in value.chars() {
-        if ch.is_whitespace() || ch == '_' || ch == '-' {
-            capitalize_next = true;
-        } else if capitalize_next {
-            result.push(ch.to_uppercase().next().unwrap());
-            capitalize_next = false;
-            first_char = false;
-        } else if first_char {
-            result.push(ch.to_lowercase().next().unwrap());
-            first_char = false;
-        } else {
-            result.push(ch);
-        }
-    }
-
-    Ok(Value::from(result))
+    Ok(Value::from(word_case::to_pascal(&value.to_string())))
 }
 
-/// Convert string to kebab-case
+/// Sprig's `kebabcase`, which is `xstrings.ToKebabCase`.
 pub fn kebabcase(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
-    let value = value.to_string();
 
-    let mut result = String::new();
-    let mut prev_is_lower = false;
-
-    for (i, ch) in value.chars().enumerate() {
-        if ch.is_uppercase() {
-            if i > 0 && prev_is_lower {
-                result.push('-');
-            }
-            result.push(ch.to_lowercase().next().unwrap());
-            prev_is_lower = false;
-        } else if ch.is_whitespace() || ch == '_' {
-            result.push('-');
-            prev_is_lower = false;
-        } else {
-            result.push(ch);
-            prev_is_lower = ch.is_lowercase();
-        }
-    }
-
-    Ok(Value::from(result))
+    Ok(Value::from(word_case::to_lower_words(
+        &value.to_string(),
+        '-',
+    )))
 }
 
-/// Swap the case of each character in the string
+/// Sprig's `swapcase`: upper and title case become lower, lower case becomes upper, or
+/// title case where it begins a word.
 pub fn swapcase(args: &[Value]) -> Result<Value, FuncError> {
     let value = &args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
-    let value = value.to_string();
 
-    let result: String = value
-        .chars()
-        .map(|ch| {
-            if ch.is_uppercase() {
-                ch.to_lowercase().next().unwrap()
-            } else if ch.is_lowercase() {
-                ch.to_uppercase().next().unwrap()
-            } else {
-                ch
-            }
-        })
-        .collect();
-
-    Ok(Value::from(result))
+    Ok(Value::from(word_case::swap(&value.to_string())))
 }
 
 /// Shuffle the characters in the string
@@ -815,13 +794,13 @@ mod tests {
     #[test]
     fn test_camelcase() {
         let result = camelcase(&[Value::String("hello_world".to_string())]).unwrap();
-        assert_eq!(result.to_string(), "helloWorld");
+        assert_eq!(result.to_string(), "HelloWorld");
     }
 
     #[test]
     fn test_camelcase_with_spaces() {
         let result = camelcase(&[Value::String("hello world test".to_string())]).unwrap();
-        assert_eq!(result.to_string(), "helloWorldTest");
+        assert_eq!(result.to_string(), "HelloWorldTest");
     }
 
     #[test]

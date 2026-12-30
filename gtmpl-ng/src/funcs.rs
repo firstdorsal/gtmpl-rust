@@ -244,6 +244,21 @@ pub fn call(args: &[Value]) -> Result<Value, FuncError> {
     }
 }
 
+/// Refuses an output past [`Limits::function_output`](crate::Limits::function_output).
+/// For the functions whose output is built from any number of inputs: each input is
+/// within the limits, and together they can be many times that.
+pub(crate) fn refuse_past_output_limit(function: &str, bytes: usize) -> Result<(), FuncError> {
+    match crate::limits::active().function_output {
+        Some(limit) if bytes > limit => Err(FuncError::TooMuchOutput {
+            function: function.to_owned(),
+            count: bytes,
+            what: "bytes".to_owned(),
+            limit,
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// How `print` and `println` render a value, which is Go's `fmt` and not the template
 /// printer: `fmt` writes `<nil>` where the template printer writes `<no value>`.
 fn printed(val: &Value) -> String {
@@ -266,13 +281,13 @@ fn printed(val: &Value) -> String {
 /// assert_eq!(&equal.unwrap(), "Hello world!");
 /// ```
 pub fn print(args: &[Value]) -> Result<Value, FuncError> {
-    Ok(val!(sprint(args)))
+    Ok(val!(sprint("print", args)?))
 }
 
 /// The joining `print` shares with the escapers: operands in their default format,
 /// with a space between two of them when neither reads as a string.
-fn sprint(args: &[Value]) -> String {
-    sprint_shown(args, |value| match value {
+fn sprint(function: &str, args: &[Value]) -> Result<String, FuncError> {
+    sprint_shown(function, args, |value| match value {
         Value::String(text) => Some(Cow::Borrowed(text.as_str())),
         _ => None,
     })
@@ -283,19 +298,20 @@ fn sprint(args: &[Value]) -> String {
 /// *string* `<no value>` -- so it shows the way a missing value does, and takes no
 /// joining space, where `fmt.Sprint` would write `<nil>` with one. Measured against
 /// Go 1.26.8: `{{ html 1 nil }}` is `1&lt;no value&gt;`, no space.
-fn sprint_printable(args: &[Value]) -> String {
-    sprint_shown(args, |value| match value {
+fn sprint_printable(function: &str, args: &[Value]) -> Result<String, FuncError> {
+    sprint_shown(function, args, |value| match value {
         Value::String(text) => Some(Cow::Borrowed(text.as_str())),
-        Value::Nil => Some(Cow::Borrowed("<no value>")),
+        Value::Nil | Value::NoValue => Some(Cow::Borrowed("<no value>")),
         _ => None,
     })
 }
 
 /// `fmt.Sprint`'s joining, with `as_string` deciding which operands count as strings.
 fn sprint_shown<'v>(
+    function: &str,
     args: &'v [Value],
     as_string: impl Fn(&'v Value) -> Option<Cow<'v, str>>,
-) -> String {
+) -> Result<String, FuncError> {
     let mut no_space = true;
     let mut s = String::new();
     for val in args {
@@ -310,8 +326,9 @@ fn sprint_shown<'v>(
             }
             no_space = false;
         }
+        refuse_past_output_limit(function, s.len())?;
     }
-    s
+    Ok(s)
 }
 
 /// An implementation of golang's fmt.Sprintln
@@ -339,6 +356,7 @@ pub fn println(args: &[Value]) -> Result<Value, FuncError> {
             for elt in iter {
                 result.push(' ');
                 result.push_str(&printed(elt));
+                refuse_past_output_limit("println", result.len())?;
             }
             result.push('\n');
             result
@@ -375,7 +393,9 @@ pub fn printf(args: &[Value]) -> Result<Value, FuncError> {
         return Err(FuncError::AtLeastXArgs("printf".into(), 1));
     }
     if let Value::String(ref s) = args[0] {
-        Ok(val!(sprintf(s, &args[1..])))
+        let out = sprintf(s, &args[1..]);
+        refuse_past_output_limit("printf", out.len())?;
+        Ok(val!(out))
     } else {
         Err(FuncError::Generic("printf requires a format string".into()))
     }
@@ -516,13 +536,10 @@ pub fn index(args: &[Value]) -> Result<Value, FuncError> {
 
 fn get_item<'a>(col: &'a Value, key: &Value) -> Result<&'a Value, FuncError> {
     let ret = match (col, key) {
-        (Value::Array(a), Value::Number(n)) => {
-            if let Some(i) = n.as_u64() {
-                a.get(i as usize)
-            } else {
-                None
-            }
-        }
+        (Value::Array(a), Value::Number(n)) => n
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| a.get(i)),
         (&Value::Object(ref o), &Value::Number(ref n))
         | (&Value::Map(ref o), &Value::Number(ref n)) => o.get(&n.to_string()),
         (&Value::Object(ref o), &Value::String(ref s))
@@ -559,7 +576,7 @@ fn get_item<'a>(col: &'a Value, key: &Value) -> Result<&'a Value, FuncError> {
 /// ```
 pub fn urlquery(args: &[Value]) -> Result<Value, FuncError> {
     use std::fmt::Write as _;
-    let joined = sprint_printable(args);
+    let joined = sprint_printable("urlquery", args)?;
     let mut escaped = String::with_capacity(joined.len());
     for &byte in joined.as_bytes() {
         match byte {
@@ -595,7 +612,7 @@ pub fn urlquery(args: &[Value]) -> Result<Value, FuncError> {
 /// assert_eq!(&text.unwrap(), "&lt;b&gt;1 &amp; 2&lt;/b&gt;");
 /// ```
 pub fn html(args: &[Value]) -> Result<Value, FuncError> {
-    let joined = sprint_printable(args);
+    let joined = sprint_printable("html", args)?;
     let mut escaped = String::with_capacity(joined.len());
     for c in joined.chars() {
         match c {
@@ -639,7 +656,7 @@ pub fn js(args: &[Value]) -> Result<Value, FuncError> {
     let push_u_escape = |escaped: &mut String, scalar: u32| {
         let _ = write!(escaped, "\\u{scalar:04X}");
     };
-    let joined = sprint_printable(args);
+    let joined = sprint_printable("js", args)?;
     let mut escaped = String::with_capacity(joined.len());
     for c in joined.chars() {
         match c {

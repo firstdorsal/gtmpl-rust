@@ -8,6 +8,12 @@
 //! assert_eq!(&output.unwrap(), "Finally! Some gtmpl for Rust");
 //! ```
 
+// Cutting a `str` at a byte position panics inside a multi-byte character, and the
+// text here comes from templates. A new slice needs `.get(..)`, or an `#[expect]`
+// that says why its positions are character boundaries. The lint only sees `[..]`,
+// not methods such as `split_at` or `truncate`, which panic the same way.
+#![cfg_attr(not(test), deny(clippy::string_slice))]
+
 pub mod error;
 mod exec;
 pub mod funcs;

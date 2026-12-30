@@ -86,6 +86,7 @@ struct Budget<T: Write> {
     limits: Limits,
     bytes_left: usize,
     iterations_left: usize,
+    held_left: usize,
     /// The instant the deadline falls on and the span it was, together, so the error
     /// can name the configured span without a fallback for a state that cannot occur.
     /// The instant is held so a check is a comparison; `None` means the clock is
@@ -110,6 +111,7 @@ impl<T: Write> Budget<T> {
             limits,
             bytes_left: limits.output_bytes.unwrap_or(usize::MAX),
             iterations_left: limits.total_iterations.unwrap_or(usize::MAX),
+            held_left: limits.held_bytes.unwrap_or(usize::MAX),
             // Paired with the span out of the same `Limits`, and only when the
             // installed deadline produced an instant at all -- an unrepresentable
             // span is no deadline, and the pair keeps the two from drifting apart.
@@ -154,6 +156,29 @@ impl<T: Write> Budget<T> {
                 limit: self.limits.total_iterations.unwrap_or(usize::MAX),
             }),
         }
+    }
+
+    /// Charges a value the render is about to keep against
+    /// [`Limits::held_bytes`] and returns what to hand back to
+    /// [`release`](Self::release) once it is dropped.
+    ///
+    /// Every place that keeps a copy has to come through here: a limit per value does
+    /// not stop a template from keeping ten thousand of them.
+    fn hold(&mut self, value: &Value) -> Result<usize, ExecError> {
+        let Some(limit) = self.limits.held_bytes else {
+            return Ok(0);
+        };
+        match size_within(value, self.held_left) {
+            Some(size) => {
+                self.held_left -= size;
+                Ok(size)
+            }
+            None => Err(ExecError::TooMuchHeld { limit }),
+        }
+    }
+
+    fn release(&mut self, size: usize) {
+        self.held_left = self.held_left.saturating_add(size);
     }
 
     /// Names the real cause of a failed write.
@@ -263,9 +288,37 @@ fn check_produced_value(value: &Value, limits: &Limits) -> Result<(), ExecError>
     Ok(())
 }
 
+/// Roughly the memory a value occupies, or `None` as soon as that is more than
+/// `budget`. Iterative, like `check_produced_value`, because a value can nest deeply.
+fn size_within(value: &Value, budget: usize) -> Option<usize> {
+    let mut size: usize = 0;
+    let mut stack = vec![value];
+    while let Some(value) = stack.pop() {
+        size = size.saturating_add(std::mem::size_of::<Value>());
+        match value {
+            // What is reserved, which can be more than what is used.
+            Value::String(text) => size = size.saturating_add(text.capacity()),
+            Value::Array(items) => stack.extend(items),
+            Value::Map(entries) | Value::Object(entries) => {
+                for (key, item) in entries {
+                    size = size.saturating_add(std::mem::size_of::<String>() + key.len());
+                    stack.push(item);
+                }
+            }
+            _ => {}
+        }
+        if size > budget {
+            return None;
+        }
+    }
+    Some(size)
+}
+
 struct Variable {
     name: String,
     value: Value,
+    /// What `Budget::hold` charged for `value`.
+    size: usize,
 }
 
 /// How a single `Value` answers a field lookup. This is the one place that decides
@@ -425,14 +478,25 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
     fn in_new_scope<R>(&mut self, body: impl FnOnce(&mut Self) -> R) -> R {
         self.vars.push_back(VecDeque::new());
         let result = body(self);
-        self.vars.pop_back();
+        if let Some(scope) = self.vars.pop_back() {
+            self.release_scope(&scope);
+        }
         result
     }
 
+    fn release_scope(&mut self, scope: &VecDeque<Variable>) {
+        for variable in scope {
+            self.writer.release(variable.size);
+        }
+    }
+
     fn assign_var(&mut self, name: &str, value: Value) -> Result<(), ExecError> {
+        let size = self.writer.hold(&value)?;
         for context in self.vars.iter_mut().rev() {
             for variable in context.iter_mut().rev() {
                 if variable.name == name {
+                    self.writer.release(variable.size);
+                    variable.size = size;
                     variable.value = value;
                     return Ok(());
                 }
@@ -448,6 +512,7 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
                 outermost.push_front(Variable {
                     name: name.to_owned(),
                     value,
+                    size,
                 });
                 return Ok(());
             }
@@ -505,6 +570,12 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
     // writes to the output.
     fn walk(&mut self, ctx: &Context, node: &'a Nodes) -> Result<Flow, ExecError> {
         self.node = Some(node);
+        // Not every slow node is a call or a loop: a lookup among very many
+        // variables is neither. Text is left out, so that a template of text alone is
+        // never interrupted.
+        if !matches!(node, Nodes::Text(_) | Nodes::List(_)) {
+            self.writer.check_deadline()?;
+        }
         match *node {
             Nodes::Action(ref n) => {
                 let val = self
@@ -561,6 +632,7 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
                 } else {
                     Value::NoValue
                 };
+                let size = self.writer.hold(&value)?;
                 let context = Context::from(value);
                 let mut vars = VecDeque::new();
                 vars.push_back(VecDeque::new());
@@ -578,34 +650,51 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
                 };
                 // A `{{break}}` cannot occur in a template body -- the parser
                 // refuses one outside a `{{range}}`, and a body is its own template.
-                return new_state.walk(&context, root).map(|_| ());
+                new_state.walk(&context, root)?;
+                for scope in std::mem::take(&mut new_state.vars) {
+                    new_state.release_scope(&scope);
+                }
+                new_state.writer.release(size);
+                return Ok(());
             }
         }
         Err(ExecError::TemplateNotDefined(name))
     }
 
     fn eval_pipeline(&mut self, ctx: &Context, pipe: &PipeNode) -> Result<Value, ExecError> {
+        let val = self.eval_commands(ctx, pipe)?;
+        self.bind(pipe, &val)?;
+        Ok(val)
+    }
+
+    fn eval_commands(&mut self, ctx: &Context, pipe: &PipeNode) -> Result<Value, ExecError> {
         let mut val: Option<Value> = None;
         for cmd in &pipe.cmds {
             val = Some(self.eval_command(ctx, cmd, &val)?);
         }
-        let val = val.ok_or_else(|| ExecError::ErrorEvaluatingPipe(pipe.to_string()))?;
+        val.ok_or_else(|| ExecError::ErrorEvaluatingPipe(pipe.to_string()))
+    }
+
+    /// Declares or assigns the variables of a pipeline.
+    fn bind(&mut self, pipe: &PipeNode, val: &Value) -> Result<(), ExecError> {
         for var in &pipe.decl {
             if pipe.is_assign {
                 self.assign_var(&var.ident[0], val.clone())?;
                 continue;
             }
+            let size = self.writer.hold(val)?;
             self.vars
                 .back_mut()
                 .map(|v| {
                     v.push_back(Variable {
                         name: var.ident[0].clone(),
                         value: val.clone(),
+                        size,
                     })
                 })
                 .ok_or(ExecError::EmptyStack)?;
         }
-        Ok(val)
+        Ok(())
     }
 
     fn eval_command(
@@ -622,7 +711,10 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         match *(*first_word) {
             Nodes::Field(ref n) => return self.eval_field_node(ctx, n, &cmd.args, val),
             Nodes::Variable(ref n) => return self.eval_variable_node(n, &cmd.args, val),
-            Nodes::Pipe(ref n) => return self.eval_pipeline(ctx, n),
+            Nodes::Pipe(ref n) => {
+                not_a_function(&cmd.args, val)?;
+                return self.eval_pipeline(ctx, n);
+            }
             Nodes::Chain(ref n) => return self.eval_chain_node(ctx, n, &cmd.args, val),
             Nodes::Identifier(ref n) => return self.eval_function(ctx, n, &cmd.args, val),
             _ => {}
@@ -676,10 +768,17 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         args: &[Nodes],
         fin: &Option<Value>,
     ) -> Result<Value, ExecError> {
+        // A piped value and the arguments already evaluated wait here while the next
+        // one is evaluated, and that can recurse.
+        let mut held = 0;
+        if let Some(ref f) = *fin {
+            held += self.writer.hold(f)?;
+        }
         let mut arg_vals = vec![];
         if !args.is_empty() {
             for arg in &args[1..] {
                 let val = self.eval_arg(ctx, arg)?;
+                held += self.writer.hold(&val)?;
                 arg_vals.push(val);
             }
         }
@@ -691,6 +790,7 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         // says, so what a check here buys is that the *next* one does not start.
         self.writer.check_deadline()?;
         let value = function(&arg_vals)?;
+        self.writer.release(held);
         check_produced_value(&value, &self.template.limits)?;
         Ok(value)
     }
@@ -710,18 +810,25 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         fin: &Option<Value>,
     ) -> Result<Value, ExecError> {
         self.writer.check_deadline()?;
+        let piped = match *fin {
+            Some(ref f) => self.writer.hold(f)?,
+            None => 0,
+        };
         let mut last: Option<Value> = None;
+        let mut held = 0;
+        let mut decided = None;
         for arg in args.iter().skip(1) {
             let val = self.eval_arg(ctx, arg)?;
             if is_true(&val) == logic.short_circuits_on() {
-                return Ok(val);
+                decided = Some(val);
+                break;
             }
+            self.writer.release(held);
+            held = self.writer.hold(&val)?;
             last = Some(val);
         }
-        if let Some(ref f) = *fin {
-            return Ok(f.clone());
-        }
-        match last {
+        self.writer.release(held + piped);
+        match decided.or_else(|| fin.clone()).or(last) {
             Some(val) => Ok(val),
             None => function(&[]).map_err(Into::into),
         }
@@ -854,7 +961,9 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
         match resolve_field(receiver, field_name)? {
             FieldOutcome::Found(Value::Function(f)) => {
                 self.writer.check_deadline()?;
-                (f.f)(std::slice::from_ref(receiver)).map_err(Into::into)
+                let value = (f.f)(std::slice::from_ref(receiver))?;
+                check_produced_value(&value, &self.template.limits)?;
+                Ok(value)
             }
             FieldOutcome::Found(field) => Ok(field.clone()),
             FieldOutcome::Absent => Ok(Value::NoValue),
@@ -901,24 +1010,28 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
                 .map_err(|e| state.wrap_error(e, node))?;
             // Neither construct is a barrier: a `{{break}}` inside a `{{with}}` ends
             // the `{{range}}` around it, which is Go's behaviour.
-            if is_true(&val) {
-                match *node {
-                    Nodes::If(ref n) => state.walk_list(ctx, &n.list),
-                    Nodes::With(ref n) => {
-                        let ctx = Context { dot: val };
-                        state.walk_list(&ctx, &n.list)
-                    }
-                    _ => Ok(Flow::Done),
-                }
-            } else {
-                match *node {
-                    Nodes::If(ref n) | Nodes::With(ref n) => match n.else_list {
-                        Some(ref otherwise) => state.walk_list(ctx, otherwise),
-                        None => Ok(Flow::Done),
-                    },
-                    _ => Ok(Flow::Done),
-                }
+            let (list, otherwise) = match *node {
+                Nodes::If(ref n) => (&n.list, &n.else_list),
+                Nodes::With(ref n) => (&n.list, &n.else_list),
+                _ => return Err(ExecError::ExpectedIfOrWith(node.to_string())),
+            };
+            if !is_true(&val) {
+                // Dropped before the branch runs, so that nested ones do not pile up.
+                drop(val);
+                return match otherwise {
+                    Some(otherwise) => state.walk_list(ctx, otherwise),
+                    None => Ok(Flow::Done),
+                };
             }
+            if matches!(node, Nodes::If(_)) {
+                drop(val);
+                return state.walk_list(ctx, list);
+            }
+            let size = state.writer.hold(&val)?;
+            let ctx = Context { dot: val };
+            let flow = state.walk_list(&ctx, list)?;
+            state.writer.release(size);
+            Ok(flow)
         })
     }
 
@@ -940,19 +1053,32 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
             }
             _ => {}
         }
+        let size = self.writer.hold(&val)?;
         let ctx = Context { dot: val };
-        self.in_new_scope(|state| state.walk_list(&ctx, &range.list))
-            // `{{continue}}` has done its work by ending the body; only `{{break}}`
-            // still concerns the loop.
-            .map(|flow| match flow {
-                Flow::Continue => Flow::Done,
-                other => other,
-            })
+        let flow = self.in_new_scope(|state| state.walk_list(&ctx, &range.list))?;
+        self.writer.release(size);
+        // `{{continue}}` has done its work by ending the body; only `{{break}}` still
+        // concerns the loop.
+        Ok(match flow {
+            Flow::Continue => Flow::Done,
+            other => other,
+        })
     }
 
     fn walk_range(&mut self, ctx: &Context, range: &'a RangeNode) -> Result<(), ExecError> {
         self.in_new_scope(|state| {
-            let val = state.eval_pipeline(ctx, &range.pipe)?;
+            let val = state.eval_commands(ctx, &range.pipe)?;
+            let size = state.writer.hold(&val)?;
+            // Go binds the range variables to the whole value first. Only the `else`
+            // of an empty one can see that, every iteration overwrites it -- so a
+            // value with elements is not copied into them.
+            let has_elements = match val {
+                Value::Object(ref map) | Value::Map(ref map) => !map.is_empty(),
+                Value::Array(ref values) => !values.is_empty(),
+                _ => false,
+            };
+            let unseen = Value::Nil;
+            state.bind(&range.pipe, if has_elements { &unseen } else { &val })?;
             let empty = match val {
                 Value::Object(ref map) | Value::Map(ref map) => {
                     let mut entries: Vec<_> = map.iter().collect();
@@ -1017,6 +1143,7 @@ impl<'a, 'b, 'c, T: Write> State<'a, 'b, 'c, T> {
                 Value::Nil | Value::NoValue => true,
                 _ => return Err(ExecError::InvalidRange(val)),
             };
+            state.writer.release(size);
             if empty {
                 if let Some(ref otherwise) = range.else_list {
                     // The parser refuses a `{{break}}` here, as Go does: this branch

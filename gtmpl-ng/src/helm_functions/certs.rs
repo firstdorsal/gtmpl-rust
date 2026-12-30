@@ -86,53 +86,147 @@ fn validity_period(
     Ok((now, until))
 }
 
-/// Parse a CA certificate from PEM and rebuild it with rcgen for signing
+/// Rebuilds the CA certificate as the issuer rcgen signs with, keeping its subject and
+/// key identifier so that certificates verify against the original.
 fn parse_ca_cert_and_rebuild(
     ca_cert_pem: &str,
     ca_key_pair: &KeyPair,
 ) -> Result<Certificate, FuncError> {
-    // Decode PEM to get DER bytes
-    let pem = ::pem::parse(ca_cert_pem)
-        .map_err(|e| FuncError::Generic(format!("Error parsing CA PEM: {}", e)))?;
+    let parse_error = |e: &dyn std::fmt::Display| {
+        FuncError::Generic(format!("Error parsing CA certificate: {e}"))
+    };
+    let pem = ::pem::parse(ca_cert_pem).map_err(|e| parse_error(&e))?;
+    let (_, original) = X509Certificate::from_der(pem.contents()).map_err(|e| parse_error(&e))?;
 
-    // Parse the X.509 certificate to extract information
-    let (_, x509_cert) = X509Certificate::from_der(pem.contents())
-        .map_err(|e| FuncError::Generic(format!("Error parsing CA certificate: {}", e)))?;
+    // The key itself rather than its encoding with the algorithm, which has more than
+    // one spelling.
+    if ca_key_pair.public_key_raw() != original.public_key().subject_public_key.data.as_ref() {
+        return Err(FuncError::Generic(
+            "genSignedCert: the CA key does not belong to the CA certificate".to_string(),
+        ));
+    }
 
-    // Extract common name from subject
-    let cn: &str = x509_cert
-        .subject()
-        .iter_common_name()
-        .next()
-        .and_then(|attr| attr.as_str().ok())
-        .unwrap_or("CA");
-
-    // Rebuild CA params
-    let mut ca_params =
-        CertificateParams::new(Vec::default()).expect("empty subject alt name can't produce error");
-    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    ca_params
-        .distinguished_name
-        .push(DnType::CommonName, cn.to_string());
-    ca_params
-        .distinguished_name
-        .push(DnType::OrganizationName, cn.to_string());
-    ca_params.key_usages.push(KeyUsagePurpose::DigitalSignature);
-    ca_params.key_usages.push(KeyUsagePurpose::KeyCertSign);
-    ca_params.key_usages.push(KeyUsagePurpose::CrlSign);
-
-    // Use the original validity period from the parsed cert
-    ca_params.not_before =
-        OffsetDateTime::from_unix_timestamp(x509_cert.validity().not_before.timestamp())
-            .unwrap_or_else(|_| OffsetDateTime::now_utc());
-    ca_params.not_after =
-        OffsetDateTime::from_unix_timestamp(x509_cert.validity().not_after.timestamp())
-            .unwrap_or_else(|_| OffsetDateTime::now_utc());
-
-    // Re-sign to get a Certificate object
-    ca_params
+    let rebuilt = CertificateParams::from_ca_cert_der(&pem.contents().into())
+        .map_err(|e| parse_error(&e))?
         .self_signed(ca_key_pair)
-        .map_err(|e| FuncError::Generic(format!("Error rebuilding CA certificate: {}", e)))
+        .map_err(|e| FuncError::Generic(format!("Error rebuilding CA certificate: {}", e)))?;
+
+    // rcgen holds one value per attribute type, so a name repeating one (two `DC`, say)
+    // would come out shortened and the signed certificate would not chain to its CA.
+    let (_, reparsed) = X509Certificate::from_der(rebuilt.der()).map_err(|e| parse_error(&e))?;
+    if reparsed.subject().as_raw() != original.subject().as_raw() {
+        return Err(FuncError::Generic(
+            "genSignedCert: the subject of this CA certificate cannot be reproduced as an \
+             issuer name (it repeats an attribute or uses an unsupported form)"
+                .to_string(),
+        ));
+    }
+
+    Ok(rebuilt)
+}
+
+/// Reads a private key in any form Sprig writes or takes one in that can sign here:
+/// PKCS#8, PKCS#1 (`RSA PRIVATE KEY`, what Sprig's `genCA` writes) or SEC1
+/// (`EC PRIVATE KEY`).
+fn read_private_key(key_pem: &str) -> Result<KeyPair, FuncError> {
+    let error = |e: &dyn std::fmt::Display| {
+        FuncError::Generic(format!("Error reading the CA private key: {e}"))
+    };
+    let pem = ::pem::parse(key_pem).map_err(|e| error(&e))?;
+    let pkcs8 = match pem.tag() {
+        "RSA PRIVATE KEY" => pkcs8(RSA_ENCRYPTION, &der(NULL, &[]), pem.contents()),
+        "EC PRIVATE KEY" => ec_to_pkcs8(pem.contents())
+            .ok_or_else(|| error(&"not an EC key that names its curve"))?,
+        _ => return KeyPair::from_pem(key_pem).map_err(|e| error(&e)),
+    };
+    KeyPair::try_from(pkcs8).map_err(|e| error(&e))
+}
+
+const INTEGER: u8 = 0x02;
+const OCTET_STRING: u8 = 0x04;
+const NULL: u8 = 0x05;
+const OBJECT_IDENTIFIER: u8 = 0x06;
+const SEQUENCE: u8 = 0x30;
+const CONTEXT_0: u8 = 0xa0;
+const CONTEXT_1: u8 = 0xa1;
+/// 1.2.840.113549.1.1.1
+const RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
+/// 1.2.840.10045.2.1
+const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+
+/// A DER element.
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut element = vec![tag];
+    if content.len() < 0x80 {
+        element.push(content.len() as u8);
+    } else {
+        let length = content.len().to_be_bytes();
+        let skipped = length.iter().take_while(|byte| **byte == 0).count();
+        element.push(0x80 | (length.len() - skipped) as u8);
+        element.extend_from_slice(&length[skipped..]);
+    }
+    element.extend_from_slice(content);
+    element
+}
+
+/// The first DER element: its tag, its content and what follows it.
+fn read_der(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, mut rest) = rest.split_first()?;
+    let mut length = usize::from(first);
+    if first >= 0x80 {
+        let (bytes, after) = rest.split_at_checked(usize::from(first & 0x7f))?;
+        length = bytes.iter().try_fold(0_usize, |length, byte| {
+            length.checked_mul(256)?.checked_add(usize::from(*byte))
+        })?;
+        rest = after;
+    }
+    let (content, rest) = rest.split_at_checked(length)?;
+    Some((tag, content, rest))
+}
+
+/// PKCS#8's `PrivateKeyInfo` around a key of the named algorithm.
+fn pkcs8(algorithm: &[u8], parameters: &[u8], key: &[u8]) -> Vec<u8> {
+    let mut identifier = der(OBJECT_IDENTIFIER, algorithm);
+    identifier.extend_from_slice(parameters);
+    let mut info = der(INTEGER, &[0]);
+    info.extend(der(SEQUENCE, &identifier));
+    info.extend(der(OCTET_STRING, key));
+    der(SEQUENCE, &info)
+}
+
+/// A SEC1 `ECPrivateKey` names its curve inside; PKCS#8 wants it next to the algorithm
+/// and `ring` accepts it nowhere else.
+fn ec_to_pkcs8(sec1: &[u8]) -> Option<Vec<u8>> {
+    let (SEQUENCE, mut fields, _) = read_der(sec1)? else {
+        return None;
+    };
+    let mut curve = None;
+    let mut kept = Vec::new();
+    while !fields.is_empty() {
+        let (tag, content, rest) = read_der(fields)?;
+        match tag {
+            CONTEXT_0 => curve = Some(content),
+            INTEGER | OCTET_STRING | CONTEXT_1 => kept.extend(der(tag, content)),
+            _ => return None,
+        }
+        fields = rest;
+    }
+    // `curve` is already a whole object identifier element.
+    Some(pkcs8(EC_PUBLIC_KEY, curve?, &der(SEQUENCE, &kept)))
+}
+
+/// What Sprig puts into every certificate that is not a CA's.
+fn use_as_leaf(params: &mut CertificateParams) {
+    params.is_ca = IsCa::ExplicitNoCa;
+    params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    params.extended_key_usages = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
 }
 
 pub fn gen_signed_cert(args: &[Value]) -> Result<Value, FuncError> {
@@ -200,7 +294,7 @@ pub fn gen_signed_cert(args: &[Value]) -> Result<Value, FuncError> {
     ))?;
 
     let (ca_cert_pem, ca_key_pair_pem) = match ca {
-        Value::Map(ca) => {
+        Value::Map(ca) | Value::Object(ca) => {
             let cert = ca
                 .get("Cert")
                 .ok_or(FuncError::Generic("No cert found".to_string()))?;
@@ -219,20 +313,15 @@ pub fn gen_signed_cert(args: &[Value]) -> Result<Value, FuncError> {
     let mut own_cert_params: CertificateParams = rcgen::CertificateParams::new(alt_names)
         .map_err(|e| FuncError::Generic(format!("Error generating certificate params: {}", e)))?;
 
-    own_cert_params.not_after = validity_period(days.into(), "genSignedCert")?.1;
+    (own_cert_params.not_before, own_cert_params.not_after) =
+        validity_period(days.into(), "genSignedCert")?;
     own_cert_params
         .distinguished_name
         .push(DnType::CommonName, common_name.clone());
     own_cert_params.use_authority_key_identifier_extension = true;
-    own_cert_params
-        .key_usages
-        .push(KeyUsagePurpose::DigitalSignature);
-    own_cert_params
-        .extended_key_usages
-        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    use_as_leaf(&mut own_cert_params);
 
-    let ca_key_pair = rcgen::KeyPair::from_pem(&ca_key_pair_pem)
-        .map_err(|e| FuncError::Generic(format!("Error generating key pair: {}", e)))?;
+    let ca_key_pair = read_private_key(&ca_key_pair_pem)?;
 
     // Parse the CA certificate PEM to extract information
     let ca_cert = parse_ca_cert_and_rebuild(&ca_cert_pem, &ca_key_pair)?;
@@ -309,7 +398,8 @@ pub fn gen_self_signed_cert(args: &[Value]) -> Result<Value, FuncError> {
     let mut cert_params: CertificateParams = rcgen::CertificateParams::new(alt_names)
         .map_err(|e| FuncError::Generic(format!("Error generating certificate params: {}", e)))?;
 
-    cert_params.not_after = validity_period(days.into(), "genSelfSignedCert")?.1;
+    (cert_params.not_before, cert_params.not_after) =
+        validity_period(days.into(), "genSelfSignedCert")?;
 
     cert_params
         .distinguished_name
@@ -317,13 +407,7 @@ pub fn gen_self_signed_cert(args: &[Value]) -> Result<Value, FuncError> {
 
     cert_params.use_authority_key_identifier_extension = true;
 
-    cert_params
-        .key_usages
-        .push(KeyUsagePurpose::DigitalSignature);
-
-    cert_params
-        .extended_key_usages
-        .push(ExtendedKeyUsagePurpose::ServerAuth);
+    use_as_leaf(&mut cert_params);
 
     let key_pair = rcgen::KeyPair::generate()
         .map_err(|e| FuncError::Generic(format!("Error generating key pair: {}", e)))?;

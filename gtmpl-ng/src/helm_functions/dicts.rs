@@ -15,15 +15,22 @@ pub fn get(args: &[Value]) -> Result<Value, FuncError> {
     let key_str = key.to_string();
 
     match dict {
-        Value::Map(m) => Ok(m.get(&key_str).cloned().unwrap_or(Value::Nil)),
-        Value::Object(o) => Ok(o.get(&key_str).cloned().unwrap_or(Value::Nil)),
+        // A missing key is an empty string, as in Sprig.
+        Value::Map(m) | Value::Object(m) => Ok(m
+            .get(&key_str)
+            .cloned()
+            .unwrap_or_else(|| Value::String(String::new()))),
         _ => Err(FuncError::Generic(
             "First argument must be a dictionary".to_string(),
         )),
     }
 }
 
-/// Set value in dictionary
+/// Returns a copy of the dictionary with the key set to the value.
+///
+/// **Unlike Sprig, this does not change the dictionary it is given.** Template values
+/// are copied, not shared, so `{{ $_ := set $d "k" "v" }}` leaves `$d` as it was. Use
+/// the result: `{{ $d = set $d "k" "v" }}`.
 pub fn set(args: &[Value]) -> Result<Value, FuncError> {
     let dict = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 3 arguments.".to_string(),
@@ -57,7 +64,11 @@ pub fn set(args: &[Value]) -> Result<Value, FuncError> {
     }
 }
 
-/// Remove key from dictionary
+/// Returns a copy of the dictionary without the key.
+///
+/// **Unlike Sprig, this does not change the dictionary it is given.** Template values
+/// are copied, not shared, so `{{ $_ := unset $d "k" }}` leaves `$d` as it was. Use
+/// the result: `{{ $d = unset $d "k" }}`.
 pub fn unset(args: &[Value]) -> Result<Value, FuncError> {
     let dict = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 2 arguments.".to_string(),
@@ -113,44 +124,53 @@ pub fn has_key(args: &[Value]) -> Result<Value, FuncError> {
     Ok(Value::Bool(has_key))
 }
 
-/// Get all keys from dictionary
+/// The keys of one or more dictionaries, each dictionary's in sorted order.
 pub fn keys(args: &[Value]) -> Result<Value, FuncError> {
-    let dict = args.first().ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 1 argument.".to_string(),
-        1,
-    ))?;
+    if args.is_empty() {
+        return Err(FuncError::AtLeastXArgs(
+            "This function requires at least 1 argument.".to_string(),
+            1,
+        ));
+    }
 
-    let keys_vec = match dict {
-        Value::Map(m) => m.keys().map(|k| Value::String(k.clone())).collect(),
-        Value::Object(o) => o.keys().map(|k| Value::String(k.clone())).collect(),
-        _ => {
-            return Err(FuncError::Generic(
-                "Argument must be a dictionary".to_string(),
-            ))
-        }
-    };
+    let mut keys_vec = Vec::new();
+    for dict in args {
+        let entries = entries_of(dict)?;
+        keys_vec.extend(sorted(entries).map(|(key, _)| Value::String(key.clone())));
+        crate::funcs::refuse_past_output_limit("keys", keys_vec.len())?;
+    }
 
     Ok(Value::Array(keys_vec))
 }
 
-/// Get all values from dictionary
+/// The values of a dictionary, in the order of their keys.
 pub fn values(args: &[Value]) -> Result<Value, FuncError> {
     let dict = args.first().ok_or(FuncError::ExactlyXArgs(
         "This function requires exactly 1 argument.".to_string(),
         1,
     ))?;
 
-    let values_vec = match dict {
-        Value::Map(m) => m.values().cloned().collect(),
-        Value::Object(o) => o.values().cloned().collect(),
-        _ => {
-            return Err(FuncError::Generic(
-                "Argument must be a dictionary".to_string(),
-            ))
-        }
-    };
+    let values_vec = sorted(entries_of(dict)?)
+        .map(|(_, value)| value.clone())
+        .collect();
 
     Ok(Value::Array(values_vec))
+}
+
+fn entries_of(value: &Value) -> Result<&HashMap<String, Value>, FuncError> {
+    match value {
+        Value::Map(entries) | Value::Object(entries) => Ok(entries),
+        _ => Err(FuncError::Generic(
+            "Argument must be a dictionary".to_string(),
+        )),
+    }
+}
+
+/// The entries in key order: a `HashMap` iterates differently every time.
+fn sorted(entries: &HashMap<String, Value>) -> impl Iterator<Item = (&String, &Value)> {
+    let mut entries: Vec<_> = entries.iter().collect();
+    entries.sort_unstable_by_key(|(key, _)| *key);
+    entries.into_iter()
 }
 
 /// Pick specific keys from dictionary
@@ -217,50 +237,76 @@ pub fn omit(args: &[Value]) -> Result<Value, FuncError> {
     }
 }
 
-/// Merge dictionaries
+/// Sprig's `merge`: `merge destination source...` returns the destination with every
+/// key it lacks, or holds an empty value for, taken from the sources. Dictionaries are
+/// merged key by key, and the first one to give a value wins.
+///
+/// Unlike Sprig, the destination itself is not changed; use the result.
 pub fn merge(args: &[Value]) -> Result<Value, FuncError> {
-    if args.is_empty() {
+    merge_all(args, false)
+}
+
+/// Merge dictionaries (must version)
+pub fn must_merge(args: &[Value]) -> Result<Value, FuncError> {
+    merge_all(args, false)
+}
+
+/// Sprig's `mergeOverwrite`: as [`merge`], but every value a source holds replaces the
+/// one before it, empty ones included. The last one wins.
+pub fn merge_overwrite(args: &[Value]) -> Result<Value, FuncError> {
+    merge_all(args, true)
+}
+
+/// Merge dictionaries with overwrite (must version)
+pub fn must_merge_overwrite(args: &[Value]) -> Result<Value, FuncError> {
+    merge_all(args, true)
+}
+
+fn merge_all(args: &[Value], overwrite: bool) -> Result<Value, FuncError> {
+    let Some((destination, sources)) = args.split_first() else {
         return Ok(Value::Map(HashMap::new()));
-    }
+    };
 
-    let mut result = HashMap::new();
-
-    for arg in args {
-        match arg {
-            Value::Map(m) => {
-                for (k, v) in m {
-                    result.insert(k.clone(), v.clone());
-                }
-            }
-            Value::Object(o) => {
-                for (k, v) in o {
-                    result.insert(k.clone(), v.clone());
-                }
-            }
-            _ => {
-                return Err(FuncError::Generic(
-                    "All arguments must be dictionaries".to_string(),
-                ))
-            }
-        }
+    let mut result = entries_of(destination)?.clone();
+    for source in sources {
+        merge_into(&mut result, entries_of(source)?, overwrite);
     }
 
     Ok(Value::Map(result))
 }
 
-/// Merge dictionaries (must version)
-pub fn must_merge(args: &[Value]) -> Result<Value, FuncError> {
-    merge(args)
-}
-
-/// Merge dictionaries with overwrite
-pub fn merge_overwrite(args: &[Value]) -> Result<Value, FuncError> {
-    merge(args)
-}
-
-/// Merge dictionaries with overwrite (must version)
-pub fn must_merge_overwrite(args: &[Value]) -> Result<Value, FuncError> {
-    merge(args)
+/// What `mergo`, the library Sprig merges with, does to two `map[string]interface{}`.
+fn merge_into(
+    destination: &mut HashMap<String, Value>,
+    source: &HashMap<String, Value>,
+    overwrite: bool,
+) {
+    for (key, value) in source {
+        // A nil erases when overwriting and is otherwise passed over, even for a key
+        // the destination does not have.
+        if crate::utils::is_absent_or_nil(value) {
+            if overwrite {
+                destination.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
+        if let (
+            Some(Value::Map(inner) | Value::Object(inner)),
+            Value::Map(from) | Value::Object(from),
+        ) = (destination.get_mut(key), value)
+        {
+            merge_into(inner, from, overwrite);
+            continue;
+        }
+        // `value_is_truthy` answers whether a value is empty.
+        if overwrite
+            || destination
+                .get(key)
+                .is_none_or(crate::helm_functions::value_is_truthy)
+        {
+            destination.insert(key.clone(), value.clone());
+        }
+    }
 }
 
 /// Deep copy a value
@@ -277,78 +323,54 @@ pub fn must_deep_copy(args: &[Value]) -> Result<Value, FuncError> {
     deep_copy(args)
 }
 
-/// Pluck values from a list of dictionaries
+/// Sprig's `pluck`: `pluck key dictionary...` lists the value of the key in every
+/// dictionary that has it.
 pub fn pluck(args: &[Value]) -> Result<Value, FuncError> {
-    let key = args.first().ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 2 arguments.".to_string(),
-        2,
-    ))?;
-    let list = args.get(1).ok_or(FuncError::ExactlyXArgs(
-        "This function requires exactly 2 arguments.".to_string(),
-        2,
+    let (key, dicts) = args.split_first().ok_or(FuncError::AtLeastXArgs(
+        "This function requires at least 1 argument.".to_string(),
+        1,
     ))?;
 
     let key_str = key.to_string();
 
-    match list {
-        Value::Array(arr) => {
-            let mut result = Vec::new();
-            for item in arr {
-                match item {
-                    Value::Map(m) => {
-                        if let Some(value) = m.get(&key_str) {
-                            result.push(value.clone());
-                        }
-                    }
-                    Value::Object(o) => {
-                        if let Some(value) = o.get(&key_str) {
-                            result.push(value.clone());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            Ok(Value::Array(result))
+    let mut result = Vec::new();
+    for dict in dicts {
+        if let Some(value) = entries_of(dict)?.get(&key_str) {
+            result.push(value.clone());
         }
-        _ => Err(FuncError::Generic(
-            "Second argument must be an array".to_string(),
-        )),
     }
+    Ok(Value::Array(result))
 }
 
-/// Dig into nested structures
+/// Sprig's `dig`: `dig key... default dictionary` follows the keys through nested
+/// dictionaries, and answers the default as soon as one is missing. A key that is there
+/// but does not hold a dictionary, with keys still to follow, is an error.
 pub fn dig(args: &[Value]) -> Result<Value, FuncError> {
-    if args.len() < 2 {
+    let [keys @ .., default, dict] = args else {
         return Err(FuncError::AtLeastXArgs(
-            "This function requires at least 2 arguments.".to_string(),
-            2,
+            "This function requires at least 3 arguments.".to_string(),
+            3,
+        ));
+    };
+    if keys.is_empty() {
+        return Err(FuncError::AtLeastXArgs(
+            "This function requires at least 3 arguments.".to_string(),
+            3,
         ));
     }
 
-    let mut current = args[0].clone();
-
-    for key in &args[1..] {
-        let key_str = key.to_string();
-
-        current = match &current {
-            Value::Map(m) => m.get(&key_str).cloned().unwrap_or(Value::Nil),
-            Value::Object(o) => o.get(&key_str).cloned().unwrap_or(Value::Nil),
-            Value::Array(arr) => {
-                if let Ok(idx) = key_str.parse::<usize>() {
-                    arr.get(idx).cloned().unwrap_or(Value::Nil)
-                } else {
-                    Value::Nil
-                }
-            }
-            _ => Value::Nil,
+    let mut current = dict;
+    for key in keys {
+        let Value::String(key) = key else {
+            return Err(FuncError::Generic("dig: keys must be strings".to_string()));
         };
-
-        if matches!(current, Value::Nil) {
-            break;
+        match entries_of(current)?.get(key) {
+            Some(value) => current = value,
+            None => return Ok(default.clone()),
         }
     }
 
-    Ok(current)
+    Ok(current.clone())
 }
 
 #[cfg(test)]
@@ -525,9 +547,12 @@ mod tests {
         map2.insert("name".to_string(), Value::String("Bob".to_string()));
         map2.insert("age".to_string(), Value::Number(25.into()));
 
-        let list = Value::Array(vec![Value::Map(map1), Value::Map(map2)]);
-
-        let result = pluck(&[Value::String("name".to_string()), list]).unwrap();
+        let result = pluck(&[
+            Value::String("name".to_string()),
+            Value::Map(map1),
+            Value::Map(map2),
+        ])
+        .unwrap();
         if let Value::Array(arr) = result {
             assert_eq!(arr.len(), 2);
             assert_eq!(arr[0].to_string(), "Alice");
@@ -547,9 +572,10 @@ mod tests {
         let dict = Value::Map(map);
 
         let result = dig(&[
-            dict,
             Value::String("a".to_string()),
             Value::String("c".to_string()),
+            Value::String("fallback".to_string()),
+            dict,
         ])
         .unwrap();
         assert_eq!(result.to_string(), "value");

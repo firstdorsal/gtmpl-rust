@@ -129,8 +129,21 @@ impl Template {
             text.into(),
             self.funcs.keys().cloned().collect(),
         )?;
-        self.tree_set.extend(tree_set);
+        self.associate(tree_set);
         Ok(())
+    }
+
+    /// Takes over parsed trees. As in Go, a definition without content does not
+    /// replace one that has some.
+    fn associate(&mut self, trees: HashMap<String, Tree>) {
+        for (name, tree) in trees {
+            // Go keeps any earlier definition over an empty one, empty or not. A tree
+            // that cannot be judged counts as having content.
+            if tree.is_empty().unwrap_or(false) && self.tree_set.contains_key(&name) {
+                continue;
+            }
+            self.tree_set.insert(name, tree);
+        }
     }
 
     /// Add the given `text` as a template with a `name`.
@@ -156,7 +169,7 @@ impl Template {
             text.into(),
             self.funcs.keys().cloned().collect(),
         )?;
-        self.tree_set.extend(tree_set);
+        self.associate(tree_set);
         Ok(())
     }
 }

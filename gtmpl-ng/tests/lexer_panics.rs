@@ -123,3 +123,12 @@ fn a_loop_keyword_inside_a_nested_template_does_not_panic() {
         assert!(error.contains("outside {{range}}"), "{source} gave {error}");
     }
 }
+
+/// Found by `fuzz_templates`: a float precision beyond what Rust's formatter accepts.
+#[test]
+fn a_huge_float_precision_does_not_panic() {
+    assert_eq!(
+        parse_and_render(r#"{{ printf "%.999999g" 1.5 }}"#).as_deref(),
+        Ok("1.5")
+    );
+}
